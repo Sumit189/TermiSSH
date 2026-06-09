@@ -20,6 +20,7 @@ const (
 	modeSearch
 	modeAdd
 	modeEdit
+	modeDeleteConfirm
 )
 
 type app struct {
@@ -188,6 +189,47 @@ func (a *app) render() {
 
 	a.renderHeader(width)
 	a.renderShell(width, height)
+
+	if a.mode == modeDeleteConfirm {
+		a.renderDeleteConfirmModal(width, height)
+	}
+}
+
+func (a *app) renderDeleteConfirmModal(width, height int) {
+	modalW := 54
+	modalH := 7
+	x := (width - modalW) / 2
+	y := (height - modalH) / 2
+
+	// Draw border and fill background to overlay opaque
+	borderRight := strings.Repeat("─", modalW-20)
+	writeAt(x, y, style("╭─ ", tnRed, bold)+style("Confirm Deletion", tnRed, bold)+style(" "+borderRight+"╮", tnRed, bold))
+
+	fill := strings.Repeat(" ", modalW-2)
+	for r := 1; r < modalH-1; r++ {
+		writeAt(x, y+r, style("│", tnRed, bold)+fill+style("│", tnRed, bold))
+	}
+
+	writeAt(x, y+modalH-1, style("╰"+strings.Repeat("─", modalW-2)+"╯", tnRed, bold))
+
+	// Message content
+	msg1 := "Are you sure you want to delete host:"
+	writeAt(x+(modalW-visibleLen(msg1))/2, y+2, msg1)
+
+	aliasText := style(a.pendingDelete, tnCyan, bold)
+	aliasLen := visibleLen(a.pendingDelete)
+	writeAt(x+(modalW-aliasLen)/2, y+3, aliasText)
+
+	// Buttons
+	buttons := style("[y]", tnRed, bold)+style(" Delete", tnComment) + "   " + style("[n]", tnGreen, bold)+style(" Cancel", tnComment)
+	writeAt(x+(modalW-visibleLen(buttons))/2, y+5, buttons)
+
+	// High-fidelity drop shadow
+	sh := style("░", tnShadow)
+	for dy := 1; dy <= modalH; dy++ {
+		writeAt(x+modalW, y+dy, sh)
+	}
+	writeAt(x+1, y+modalH, style(strings.Repeat("░", modalW), tnShadow))
 }
 
 func (a *app) renderHeader(width int) {
@@ -256,10 +298,13 @@ func (a *app) renderShell(width, height int) {
 	footer := actionBar([]string{"Enter", "p pin", "n new", "e edit", "d del", "/ find", "t theme", "r reload", "q quit"})
 	if a.mode == modeSearch {
 		footer = actionBar([]string{"type", "Backspace", "Esc close", "Enter close"})
+	} else if a.mode == modeDeleteConfirm {
+		footer = actionBar([]string{"y delete", "n cancel", "Esc cancel"})
 	}
 	writeAt(3, height-2, footer)
 	if a.message != "" {
-		writeAt(3, height-4, toast(a.message, width-6))
+		isDanger := a.mode == modeDeleteConfirm || strings.Contains(strings.ToLower(a.message), "failed") || strings.Contains(strings.ToLower(a.message), "error")
+		writeAt(3, height-4, toast(a.message, width-6, isDanger))
 	}
 }
 
@@ -400,7 +445,8 @@ func (a *app) renderForm(width, height int) {
 	writeAt(1, height-2, style(strings.Repeat(" ", width), tnBgBar))
 	writeAt(3, height-2, footer)
 	if a.message != "" {
-		writeAt(3, height-4, toast(a.message, width-6))
+		isDanger := strings.Contains(strings.ToLower(a.message), "failed") || strings.Contains(strings.ToLower(a.message), "error")
+		writeAt(3, height-4, toast(a.message, width-6, isDanger))
 	}
 }
 
@@ -449,8 +495,21 @@ func (a *app) handleKey(key string) {
 		a.handleFormKey(key)
 	case modeSearch:
 		a.handleSearchKey(key)
+	case modeDeleteConfirm:
+		a.handleDeleteConfirmKey(key)
 	default:
 		a.handleListKey(key)
+	}
+}
+
+func (a *app) handleDeleteConfirmKey(key string) {
+	switch key {
+	case "esc":
+		a.mode = modeList
+		a.pendingDelete = ""
+		a.message = "deletion cancelled"
+	case "ctrl-c":
+		a.quit = true
 	}
 }
 
@@ -461,6 +520,15 @@ func (a *app) handleRune(r rune) {
 	case modeSearch:
 		a.query += string(r)
 		a.applyFilter()
+	case modeDeleteConfirm:
+		switch r {
+		case 'y', 'Y':
+			a.executeDelete()
+		case 'n', 'N':
+			a.mode = modeList
+			a.pendingDelete = ""
+			a.message = "deletion cancelled"
+		}
 	default:
 		switch r {
 		case 'q':
@@ -651,19 +719,28 @@ func (a *app) deleteSelected() {
 	if host == nil {
 		return
 	}
-	if a.pendingDelete != host.Alias {
-		a.pendingDelete = host.Alias
-		a.message = "press d again to delete " + host.Alias
+	a.mode = modeDeleteConfirm
+	a.pendingDelete = host.Alias
+	a.message = "Delete host " + host.Alias + "? (y/n)"
+}
+
+func (a *app) executeDelete() {
+	if a.pendingDelete == "" {
+		a.mode = modeList
 		return
 	}
-	if err := DeleteHost(a.configPath, host.Alias); err != nil {
+	alias := a.pendingDelete
+	if err := DeleteHost(a.configPath, alias); err != nil {
 		a.message = err.Error()
+		a.mode = modeList
+		a.pendingDelete = ""
 		return
 	}
-	delete(a.favorites, host.Alias)
+	delete(a.favorites, alias)
 	_ = SaveFavorites(a.favoritesPath, a.favorites)
+	a.message = "deleted " + alias
+	a.mode = modeList
 	a.pendingDelete = ""
-	a.message = "deleted " + host.Alias
 	if err := a.load(); err != nil {
 		a.message = err.Error()
 	}
@@ -1155,8 +1232,12 @@ func commandPreview(width int, command string) string {
 	return label + style(pad(truncate(command, bodyWidth), bodyWidth), tnGreen, bold)
 }
 
-func toast(message string, width int) string {
-	return style(pad(truncate(" ◈ "+message, width), width), tnYellow, bold, tnBgKey)
+func toast(message string, width int, danger bool) string {
+	color := tnYellow
+	if danger {
+		color = tnRed
+	}
+	return style(pad(truncate(" ◈ "+message, width), width), color, bold, tnBgKey)
 }
 
 func fieldLabel(label string, active bool) string {
