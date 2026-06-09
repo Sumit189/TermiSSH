@@ -17,7 +17,7 @@ A minimal Go terminal UI for managing `~/.ssh/config`, shaped like a compact ter
 ## Installation
 
 ### 1. Download
-Download the pre-compiled binary matching your platform from the **GitHub Releases** page:
+Download the pre-compiled binary matching your platform from the [GitHub Releases](https://github.com/Sumit189/TermiSSH/releases) page:
 *   **macOS (Intel / Apple Silicon):** `termissh-darwin-amd64` / `termissh-darwin-arm64`
 *   **Linux (Intel / ARM):** `termissh-linux-amd64` / `termissh-linux-arm64`
 
@@ -34,12 +34,35 @@ Choose **one** of the options below:
     *(Automatically moves binary to `~/.local/bin/termissh` and configures your shell PATH)*
 
 *   **Option B: Manual Install**
+    Copy and run the commands for your platform (assumes binary was downloaded to `~/Downloads`):
+
+    **macOS (Apple Silicon M1/M2/M3/M4):**
     ```sh
-    mv termissh-<os>-<arch> termissh && chmod +x termissh
-    
-    # System-wide:
-    sudo mv termissh /usr/local/bin/
-    # OR User-local:
+    mv ~/Downloads/termissh-darwin-arm64 termissh
+    xattr -d com.apple.quarantine termissh
+    chmod +x termissh
+    mkdir -p ~/.local/bin && mv termissh ~/.local/bin/
+    ```
+
+    **macOS (Intel):**
+    ```sh
+    mv ~/Downloads/termissh-darwin-amd64 termissh
+    xattr -d com.apple.quarantine termissh
+    chmod +x termissh
+    mkdir -p ~/.local/bin && mv termissh ~/.local/bin/
+    ```
+
+    **Linux (Intel/AMD 64-bit):**
+    ```sh
+    mv ~/Downloads/termissh-linux-amd64 termissh
+    chmod +x termissh
+    mkdir -p ~/.local/bin && mv termissh ~/.local/bin/
+    ```
+
+    **Linux (ARM 64-bit):**
+    ```sh
+    mv ~/Downloads/termissh-linux-arm64 termissh
+    chmod +x termissh
     mkdir -p ~/.local/bin && mv termissh ~/.local/bin/
     ```
 
