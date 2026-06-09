@@ -16,51 +16,40 @@ A minimal Go terminal UI for managing `~/.ssh/config`, shaped like a compact ter
 
 ## Installation
 
-### Step 1: Download the Binary
+### 1. Download
+Download the pre-compiled binary matching your platform from the **GitHub Releases** page:
+*   **macOS (Intel / Apple Silicon):** `termissh-darwin-amd64` / `termissh-darwin-arm64`
+*   **Linux (Intel / ARM):** `termissh-linux-amd64` / `termissh-linux-arm64`
 
-Download the pre-compiled binary matching your operating system and CPU architecture from the **GitHub Releases** page:
-- macOS (Intel): `termissh-darwin-amd64`
-- macOS (Apple Silicon): `termissh-darwin-arm64`
-- Linux (Intel): `termissh-linux-amd64`
-- Linux (ARM): `termissh-linux-arm64`
+*(macOS users: Run `xattr -d com.apple.quarantine termissh-*` after downloading to clear security flags).*
 
-### Step 2: Install (Script or Manual)
+### 2. Install
+Choose **one** of the options below:
 
-#### Option A: Using the Installer Script
+*   **Option A: Installer Script (Recommended)**
+    Place the downloaded binary in the repository directory and run:
+    ```sh
+    ./install.sh
+    ```
+    *(Automatically moves binary to `~/.local/bin/termissh` and configures your shell PATH)*
 
-Keep the downloaded binary in the same directory as the `install.sh` script and run:
+*   **Option B: Manual Install**
+    ```sh
+    mv termissh-<os>-<arch> termissh && chmod +x termissh
+    
+    # System-wide:
+    sudo mv termissh /usr/local/bin/
+    # OR User-local:
+    mkdir -p ~/.local/bin && mv termissh ~/.local/bin/
+    ```
 
-```sh
-./install.sh
-```
-
-The script will automatically detect your platform, copy the binary to `~/.local/bin/termissh`, make it executable, and prompt you to automatically update your shell PATH (`~/.zshrc`, `~/.bash_profile`, or `~/.bashrc`).
-
-#### Option B: Manual Installation
-
-If you prefer to set it up manually, run the following commands in your terminal:
-
-```sh
-# 1. Rename the downloaded binary to "termissh"
-mv termissh-<os>-<arch> termissh
-
-# 2. Make the binary executable
-chmod +x termissh
-
-# 3. Move it to your PATH
-# Option B1: System-wide (requires sudo)
-sudo mv termissh /usr/local/bin/
-
-# Option B2: User-local (no sudo)
-mkdir -p ~/.local/bin
-mv termissh ~/.local/bin/
-# Ensure ~/.local/bin is in your PATH (e.g. export PATH="$HOME/.local/bin:$PATH" in ~/.zshrc)
-```
+*   **Option C: Shell Alias (No moving required)**
+    Add this line to your `~/.zshrc` or `~/.bashrc`:
+    ```sh
+    alias termissh="/absolute/path/to/downloaded/termissh"
+    ```
 
 ### Alternatively: Build from Source
-
-If you have Go 1.22+ installed and prefer to build the binary manually from source, run:
-
 ```sh
 go build -o termissh
 ```
