@@ -16,36 +16,52 @@ A minimal Go terminal UI for managing `~/.ssh/config`, shaped like a compact ter
 
 ## Installation
 
-### 1. Download the Binary
+### Step 1: Download the Binary
 
-Download the pre-compiled binary matching your operating system and CPU architecture from the **GitHub Releases** page of your repository:
+Download the pre-compiled binary matching your operating system and CPU architecture from the **GitHub Releases** page:
 - macOS (Intel): `termissh-darwin-amd64`
 - macOS (Apple Silicon): `termissh-darwin-arm64`
 - Linux (Intel): `termissh-linux-amd64`
 - Linux (ARM): `termissh-linux-arm64`
 
-*Note: Keep the downloaded file in your current directory so the installer can find it.*
+### Step 2: Install (Script or Manual)
 
-### 2. Run the Installer
+#### Option A: Using the Installer Script
 
-Run the interactive installation script from the repository:
+Keep the downloaded binary in the same directory as the `install.sh` script and run:
 
 ```sh
 ./install.sh
 ```
 
-The script will automatically:
-1. Detect your operating system and CPU architecture.
-2. Find the downloaded pre-compiled binary (or compile from source if no binary is found and Go is installed).
-3. Copy it to `~/.local/bin/termissh` and make it executable.
-4. Prompt you to automatically append `~/.local/bin` to your shell PATH (`~/.zshrc`, `~/.bash_profile`, or `~/.bashrc`).
+The script will automatically detect your platform, copy the binary to `~/.local/bin/termissh`, make it executable, and prompt you to automatically update your shell PATH (`~/.zshrc`, `~/.bash_profile`, or `~/.bashrc`).
 
-### From Source
+#### Option B: Manual Installation
 
-Ensure you have Go 1.22+ installed, then build the binary:
+If you prefer to set it up manually, run the following commands in your terminal:
 
 ```sh
-# Build and name the binary locally
+# 1. Rename the downloaded binary to "termissh"
+mv termissh-<os>-<arch> termissh
+
+# 2. Make the binary executable
+chmod +x termissh
+
+# 3. Move it to your PATH
+# Option B1: System-wide (requires sudo)
+sudo mv termissh /usr/local/bin/
+
+# Option B2: User-local (no sudo)
+mkdir -p ~/.local/bin
+mv termissh ~/.local/bin/
+# Ensure ~/.local/bin is in your PATH (e.g. export PATH="$HOME/.local/bin:$PATH" in ~/.zshrc)
+```
+
+### Alternatively: Build from Source
+
+If you have Go 1.22+ installed and prefer to build the binary manually from source, run:
+
+```sh
 go build -o termissh
 ```
 
