@@ -1,0 +1,21 @@
+# Binaries and executables
+termissh
+release/
+termissh.exe
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binaries
+*.test
+*.out
+
+# Go cache
+.gocache/
+
+# Local TermiSSH config and state files
+.termissh-theme
+.termissh-favorites
+test_ssh_config

@@ -1,0 +1,1283 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+)
+
+type mode int
+
+const (
+	modeList mode = iota
+	modeSearch
+	modeAdd
+	modeEdit
+)
+
+type app struct {
+	configPath    string
+	favoritesPath string
+	themePath     string
+	activeTheme   int
+	hosts         []HostEntry
+	filtered      []HostEntry
+	favorites     map[string]bool
+	selected      int
+	scroll        int
+	query         string
+	mode          mode
+	message       string
+	inputs        []field
+	active        int
+	termState     *termios
+	quit          bool
+	connectTo     string
+	editAlias     string
+	pendingDelete string
+}
+
+type field struct {
+	label string
+	value string
+}
+
+type mouseEvent struct {
+	x int
+	y int
+}
+
+func main() {
+	configPath := defaultConfigPath()
+	if len(os.Args) > 1 {
+		configPath = os.Args[1]
+	}
+	a := &app{
+		configPath:    configPath,
+		favoritesPath: defaultFavoritesPath(configPath),
+		themePath:     defaultThemePath(configPath),
+		favorites:     make(map[string]bool),
+	}
+	if err := a.loadTheme(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if err := a.loadFavorites(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if err := a.load(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if err := a.run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if a.connectTo != "" {
+		cmd := exec.Command("ssh", a.connectTo)
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "ssh %s failed: %v\n", a.connectTo, err)
+			os.Exit(1)
+		}
+	}
+}
+
+func (a *app) load() error {
+	hosts, err := LoadHosts(a.configPath)
+	if err != nil {
+		return err
+	}
+	a.hosts = hosts
+	a.applyFilter()
+	return nil
+}
+
+func (a *app) loadFavorites() error {
+	favorites, err := LoadFavorites(a.favoritesPath)
+	if err != nil {
+		return err
+	}
+	a.favorites = favorites
+	return nil
+}
+
+func (a *app) run() error {
+	state, err := makeRaw(os.Stdin.Fd())
+	if err != nil {
+		return err
+	}
+	a.termState = state
+	defer a.closeTerminal()
+	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
+
+	for !a.quit && a.connectTo == "" {
+		a.render()
+		event, err := readEvent(os.Stdin)
+		if err != nil {
+			return err
+		}
+		a.handle(event)
+	}
+	return nil
+}
+
+func (a *app) closeTerminal() {
+	fmt.Print("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
+	restore(os.Stdin.Fd(), a.termState)
+}
+
+func (a *app) applyFilter() {
+	type result struct {
+		host  HostEntry
+		score int
+	}
+	results := make([]result, 0, len(a.hosts))
+	a.filtered = a.filtered[:0]
+	for _, host := range a.hosts {
+		if score := host.SearchScore(a.query); score > 0 {
+			results = append(results, result{host: host, score: score})
+		}
+	}
+	sort.SliceStable(results, func(i, j int) bool {
+		leftPinned := a.isPinned(results[i].host.Alias)
+		rightPinned := a.isPinned(results[j].host.Alias)
+		if leftPinned != rightPinned {
+			return leftPinned
+		}
+		if results[i].score != results[j].score {
+			return results[i].score > results[j].score
+		}
+		return strings.ToLower(results[i].host.Alias) < strings.ToLower(results[j].host.Alias)
+	})
+	for _, result := range results {
+		a.filtered = append(a.filtered, result.host)
+	}
+	if a.selected >= len(a.filtered) {
+		a.selected = len(a.filtered) - 1
+	}
+	if a.selected < 0 {
+		a.selected = 0
+	}
+}
+
+func (a *app) render() {
+	width, height := terminalSize()
+	if width < 82 || height < 22 {
+		clear()
+		writeAt(2, 2, style("◆ ", tnYellow, bold)+style("TermiSSH", tnCyan, bold))
+		writeAt(2, 4, style("Terminal too small — ", dim)+style(fmt.Sprintf("%d×%d", width, height), tnRed, bold)+style(" (need 82×22)", dim))
+		return
+	}
+	clear()
+
+	if a.mode == modeAdd || a.mode == modeEdit {
+		a.renderForm(width, height)
+		return
+	}
+
+	a.renderHeader(width)
+	a.renderShell(width, height)
+}
+
+func (a *app) renderHeader(width int) {
+	// GH Dark top bar: solid blue line
+	barColors := []string{tnBlue, tnBlue, tnBlue, tnBlue, tnBlue, tnBlue, tnBlue, tnBlue, tnBlue}
+	writeAt(1, 1, gradientBar(width, barColors, '▄'))
+
+	brand := style("◆ ", tnYellow, bold) + style("TermiSSH", tnBlue, bold)
+	writeAt(3, 2, brand)
+	writeAt(16, 2, style("SSH workspace", dim, italic))
+
+	stats := []string{
+		chip(fmt.Sprintf("%d hosts", len(a.hosts)), tnBlue),
+		chip(fmt.Sprintf("%d pinned", a.favoriteCount()), tnBlue),
+		chip("~/.ssh/config", dim),
+	}
+	x := width - 3
+	for i := len(stats) - 1; i >= 0; i-- {
+		x -= visibleLen(stats[i])
+		writeAt(x, 2, stats[i])
+		x -= 1
+	}
+	// Separator fading blue → gray
+	sepColors := []string{tnBlue, tnBlue, tnGray, tnGray, tnGray}
+	writeAt(3, 3, gradientBar(max(0, width-6), sepColors, '─'))
+}
+
+func (a *app) renderShell(width, height int) {
+	leftW := min(48, max(38, width/3+2))
+	rightX := leftW + 4
+	rightW := width - rightX - 2
+	panelTop := 5
+	panelH := height - 8
+
+	search := a.query
+	if search == "" {
+		search = "name, user, ip, key, proxy..."
+	}
+	drawBoxWithShadow(2, panelTop, leftW, panelH, " Hosts ")
+	writeAt(4, panelTop+2, searchPill(leftW-4, search, a.mode == modeSearch))
+	writeAt(4, panelTop+4, style("Inventory", bold, tnBlue))
+	writeAt(leftW-14, panelTop+4, style(fmt.Sprintf("%d match", len(a.filtered)), tnComment))
+
+	visibleRows := max(1, (panelH-9)/3)
+	a.clampScroll(visibleRows)
+	for i := 0; i < visibleRows; i++ {
+		idx := a.scroll + i
+		y := panelTop + 6 + i*3
+		if idx >= len(a.filtered) {
+			writeAt(5, y, style("·", dim))
+			continue
+		}
+		host := a.filtered[idx]
+		a.renderHostRow(4, y, leftW-4, host, idx == a.selected)
+	}
+
+	if a.selectedHost() != nil {
+		drawBoxAccent(rightX, panelTop, rightW, panelH, " Connection ", tnCyan)
+	} else {
+		drawBoxWithShadow(rightX, panelTop, rightW, panelH, " Connection ")
+	}
+	a.renderDetails(rightX+2, panelTop+2, rightW-4, panelH-4)
+
+	// Dark footer bar
+	writeAt(1, height-2, style(strings.Repeat(" ", width), tnBgBar))
+	footer := actionBar([]string{"Enter", "p pin", "n new", "e edit", "d del", "/ find", "t theme", "r reload", "q quit"})
+	if a.mode == modeSearch {
+		footer = actionBar([]string{"type", "Backspace", "Esc close", "Enter close"})
+	}
+	writeAt(3, height-2, footer)
+	if a.message != "" {
+		writeAt(3, height-4, toast(a.message, width-6))
+	}
+}
+
+func (a *app) renderHostRow(x, y, width int, host HostEntry, selected bool) {
+	pin := " "
+	pinStyle := dim
+	if a.isPinned(host.Alias) {
+		pin = "★"
+		pinStyle = tnYellow
+	}
+	port := host.Port
+	if port == "" {
+		port = "22"
+	}
+	user := valueOr(host.User, "default")
+	hostName := valueOr(host.HostName, host.Alias)
+	aliasW := max(8, width-14)
+	nameLine := style(pin, pinStyle) + " " + style(truncate(host.Alias, aliasW), bold, tnFg)
+	meta := truncate(fmt.Sprintf("%s  :%s", hostName, port), max(8, width-4))
+	userLine := style("  "+truncate(user, max(6, width/3)), tnGreen) + style("  "+meta, tnComment)
+
+	if selected {
+		writeAt(x, y, style(pad("▌ "+plain(host.Alias), width), tnBgSel, bold, tnCyan))
+		writeAt(x, y+1, style(pad("  "+truncate(host.Destination(), width-4), width), tnBgSel, tnBlue))
+		writeAt(x, y+2, style(pad("  ↵ connect", width), tnBgSel, tnComment))
+		return
+	}
+	writeAt(x, y, nameLine)
+	writeAt(x, y+1, userLine)
+	writeAt(x, y+2, style(strings.Repeat("─", max(0, width-2)), tnGray))
+}
+
+func (a *app) renderDetails(x, y, width int, maxH int) {
+	host := a.selectedHost()
+	if host == nil {
+		writeAt(x, y, style("No hosts yet", bold, tnCyan))
+		writeAt(x, y+2, style("Press ", dim)+style("n", tnYellow, bold)+style(" to create your first SSH entry.", dim))
+		return
+	}
+
+	badge := chip("not pinned", dim)
+	if a.isPinned(host.Alias) {
+		badge = chip("★ favorite", tnYellow)
+	}
+	writeAt(x, y, style(truncate(host.Alias, max(1, width-visibleLen(badge)-2)), bold, tnCyan))
+	writeAt(x+width-visibleLen(badge), y, badge)
+	writeAt(x, y+2, commandPreview(width, "ssh "+host.Alias))
+	if maxH < 13 {
+		writeAt(x, y+5, metricLine(width, "Host", valueOr(host.HostName, "-")))
+		writeAt(x, y+7, metricLine(width, "User", valueOr(host.User, "default")))
+		return
+	}
+
+	writeAt(x, y+5, style("Profile", bold, tnBlue))
+	writeAt(x, y+6, style(strings.Repeat("─", width), tnGray))
+	writeAt(x, y+8, metricLine(width, "Destination", valueOr(host.Destination(), "-")))
+	writeAt(x, y+10, metricLine(width, "HostName", valueOr(host.HostName, "-")))
+	writeAt(x, y+12, metricLine(width, "User", valueOr(host.User, "default")))
+	if maxH < 18 {
+		return
+	}
+	writeAt(x, y+14, metricLine(width, "Port", valueOr(host.Port, "22")))
+	writeAt(x, y+16, metricLine(width, "Identity", valueOr(host.IdentityFile, "default agent/key")))
+
+	optionY := y + 19
+	if maxH >= 25 {
+		options := extraOptions(*host)
+		writeAt(x, optionY, style("SSH options", bold, tnBlue))
+		if len(options) > 0 {
+			for i, option := range options {
+				if i >= 3 {
+					writeAt(x, optionY+2+i, style(fmt.Sprintf("+ %d more", len(options)-i), dim))
+					break
+				}
+				writeAt(x, optionY+2+i, style("• ", tnBlue)+style(truncate(option, width-2), tnComment))
+			}
+		} else {
+			writeAt(x, optionY+2, style("No extra options in this Host block", dim))
+		}
+	}
+}
+
+func (a *app) selectedHost() *HostEntry {
+	if len(a.filtered) == 0 || a.selected < 0 || a.selected >= len(a.filtered) {
+		return nil
+	}
+	return &a.filtered[a.selected]
+}
+
+func (a *app) favoriteCount() int {
+	count := 0
+	for _, host := range a.hosts {
+		if a.isPinned(host.Alias) {
+			count++
+		}
+	}
+	return count
+}
+
+func (a *app) renderForm(width, height int) {
+	clear()
+	// Top gradient bar
+	barColors := []string{tnBlue, tnBlue, tnBlue, tnPurple, tnPurple, tnPurple, tnBlue, tnBlue, tnBlue}
+	writeAt(1, 1, gradientBar(width, barColors, '▄'))
+
+	title := "New SSH Entry"
+	boxTitle := " Create Host "
+	accent := tnGreen
+	if a.mode == modeEdit {
+		title = "Edit SSH Entry"
+		boxTitle = " Edit Host "
+		accent = tnYellow
+	}
+	logoColors := []string{tnBlue, tnBlue, tnBlue, tnLavend, tnBlue, tnBlue, tnBlue}
+	writeAt(3, 2, style("◆ ", tnYellow, bold)+gradientText("TermiSSH", logoColors))
+	writeAt(3, 4, style(title, bold, accent))
+	writeAt(3, 5, style("Build a clean SSH profile. Required fields are Alias and HostName.", dim, italic))
+
+	formW := min(82, width-6)
+	formH := min(19, height-8)
+	drawBoxAccent(3, 7, formW, formH, boxTitle, accent)
+	for i, input := range a.inputs {
+		y := 10 + i*3
+		label := input.label
+		value := input.value
+		empty := false
+		if value == "" {
+			value = placeholder(label)
+			empty = true
+		}
+		writeAt(6, y, fieldLabel(label, i == a.active))
+		line := inputField(formW-24, value, i == a.active, empty)
+		writeAt(22, y, line)
+		writeAt(22, y+1, style(fieldHint(label), dim))
+	}
+
+	footer := actionBar([]string{"Tab next", "Shift+Tab prev", "Enter save", "Esc cancel"})
+	writeAt(1, height-2, style(strings.Repeat(" ", width), tnBgBar))
+	writeAt(3, height-2, footer)
+	if a.message != "" {
+		writeAt(3, height-4, toast(a.message, width-6))
+	}
+}
+
+func (a *app) clampScroll(visibleRows int) {
+	if a.selected < a.scroll {
+		a.scroll = a.selected
+	}
+	if a.selected >= a.scroll+visibleRows {
+		a.scroll = a.selected - visibleRows + 1
+	}
+	if a.scroll < 0 {
+		a.scroll = 0
+	}
+}
+
+func (a *app) handle(event any) {
+	switch ev := event.(type) {
+	case mouseEvent:
+		a.handleMouse(ev)
+	case string:
+		a.handleKey(ev)
+	case rune:
+		a.handleRune(ev)
+	}
+}
+
+func (a *app) handleMouse(ev mouseEvent) {
+	if a.mode != modeList {
+		return
+	}
+	panelTop := 4
+	rowStart := panelTop + 6
+	if ev.y < rowStart {
+		return
+	}
+	idx := a.scroll + (ev.y-rowStart)/2
+	if idx >= 0 && idx < len(a.filtered) {
+		a.selected = idx
+		a.connect()
+	}
+}
+
+func (a *app) handleKey(key string) {
+	switch a.mode {
+	case modeAdd, modeEdit:
+		a.handleFormKey(key)
+	case modeSearch:
+		a.handleSearchKey(key)
+	default:
+		a.handleListKey(key)
+	}
+}
+
+func (a *app) handleRune(r rune) {
+	switch a.mode {
+	case modeAdd, modeEdit:
+		a.inputs[a.active].value += string(r)
+	case modeSearch:
+		a.query += string(r)
+		a.applyFilter()
+	default:
+		switch r {
+		case 'q':
+			a.quit = true
+		case 'n':
+			a.startAdd()
+		case 'e':
+			a.startEdit()
+		case 'd':
+			a.deleteSelected()
+		case 'p':
+			a.togglePin()
+		case '/':
+			a.mode = modeSearch
+		case 't':
+			a.cycleTheme()
+		case 'r':
+			a.pendingDelete = ""
+			if err := a.load(); err != nil {
+				a.message = err.Error()
+			} else {
+				a.message = "reloaded"
+			}
+		}
+	}
+}
+
+func (a *app) isPinned(alias string) bool {
+	return a.favorites[alias]
+}
+
+func (a *app) togglePin() {
+	if len(a.filtered) == 0 {
+		return
+	}
+	alias := a.filtered[a.selected].Alias
+	if a.favorites[alias] {
+		delete(a.favorites, alias)
+		a.message = "unpinned " + alias
+	} else {
+		a.favorites[alias] = true
+		a.message = "pinned " + alias
+	}
+	if err := SaveFavorites(a.favoritesPath, a.favorites); err != nil {
+		a.message = err.Error()
+		return
+	}
+	a.applyFilter()
+	for idx, host := range a.filtered {
+		if host.Alias == alias {
+			a.selected = idx
+			break
+		}
+	}
+}
+
+func (a *app) handleListKey(key string) {
+	switch key {
+	case "ctrl-c", "esc":
+		a.quit = true
+	case "up":
+		a.pendingDelete = ""
+		if a.selected > 0 {
+			a.selected--
+		}
+	case "down":
+		a.pendingDelete = ""
+		if a.selected < len(a.filtered)-1 {
+			a.selected++
+		}
+	case "pgup":
+		a.pendingDelete = ""
+		a.selected = max(0, a.selected-10)
+	case "pgdn":
+		a.pendingDelete = ""
+		a.selected = min(len(a.filtered)-1, a.selected+10)
+	case "enter":
+		a.connect()
+	}
+}
+
+func (a *app) handleSearchKey(key string) {
+	switch key {
+	case "esc", "enter":
+		a.mode = modeList
+	case "backspace":
+		a.query = trimLastRune(a.query)
+		a.applyFilter()
+	case "ctrl-c":
+		a.quit = true
+	}
+}
+
+func (a *app) handleFormKey(key string) {
+	switch key {
+	case "ctrl-c":
+		a.quit = true
+	case "esc":
+		a.mode = modeList
+		a.message = "entry unchanged"
+	case "tab", "down":
+		a.active = (a.active + 1) % len(a.inputs)
+	case "shift-tab", "up":
+		a.active--
+		if a.active < 0 {
+			a.active = len(a.inputs) - 1
+		}
+	case "backspace":
+		a.inputs[a.active].value = trimLastRune(a.inputs[a.active].value)
+	case "enter":
+		if a.active < len(a.inputs)-1 {
+			a.active++
+			return
+		}
+		a.saveForm()
+	}
+}
+
+func (a *app) startAdd() {
+	a.mode = modeAdd
+	a.editAlias = ""
+	a.pendingDelete = ""
+	a.active = 0
+	a.inputs = []field{
+		{label: "Alias"},
+		{label: "HostName"},
+		{label: "User"},
+		{label: "Port"},
+		{label: "IdentityFile"},
+	}
+	a.message = ""
+}
+
+func (a *app) startEdit() {
+	host := a.selectedHost()
+	if host == nil {
+		return
+	}
+	a.mode = modeEdit
+	a.editAlias = host.Alias
+	a.pendingDelete = ""
+	a.active = 0
+	a.inputs = []field{
+		{label: "Alias", value: host.Alias},
+		{label: "HostName", value: host.HostName},
+		{label: "User", value: host.User},
+		{label: "Port", value: host.Port},
+		{label: "IdentityFile", value: host.IdentityFile},
+	}
+	a.message = ""
+}
+
+func (a *app) saveForm() {
+	host := HostEntry{
+		Alias:        strings.TrimSpace(a.inputs[0].value),
+		HostName:     strings.TrimSpace(a.inputs[1].value),
+		User:         strings.TrimSpace(a.inputs[2].value),
+		Port:         strings.TrimSpace(a.inputs[3].value),
+		IdentityFile: strings.TrimSpace(a.inputs[4].value),
+	}
+	if a.mode == modeEdit {
+		if err := UpdateHost(a.configPath, a.editAlias, host); err != nil {
+			a.message = err.Error()
+			return
+		}
+		if a.editAlias != host.Alias && a.favorites[a.editAlias] {
+			delete(a.favorites, a.editAlias)
+			a.favorites[host.Alias] = true
+			_ = SaveFavorites(a.favoritesPath, a.favorites)
+		}
+	} else if err := AppendHost(a.configPath, host); err != nil {
+		a.message = err.Error()
+		return
+	}
+	if err := a.load(); err != nil {
+		a.message = err.Error()
+		return
+	}
+	a.query = host.Alias
+	a.applyFilter()
+	a.mode = modeList
+	a.editAlias = ""
+	a.message = "saved " + host.Alias
+}
+
+func (a *app) deleteSelected() {
+	host := a.selectedHost()
+	if host == nil {
+		return
+	}
+	if a.pendingDelete != host.Alias {
+		a.pendingDelete = host.Alias
+		a.message = "press d again to delete " + host.Alias
+		return
+	}
+	if err := DeleteHost(a.configPath, host.Alias); err != nil {
+		a.message = err.Error()
+		return
+	}
+	delete(a.favorites, host.Alias)
+	_ = SaveFavorites(a.favoritesPath, a.favorites)
+	a.pendingDelete = ""
+	a.message = "deleted " + host.Alias
+	if err := a.load(); err != nil {
+		a.message = err.Error()
+	}
+}
+
+func (a *app) connect() {
+	if len(a.filtered) == 0 {
+		return
+	}
+	a.connectTo = a.filtered[a.selected].Alias
+	a.closeTerminal()
+}
+
+func readEvent(r io.Reader) (any, error) {
+	var buf [1]byte
+	if _, err := r.Read(buf[:]); err != nil {
+		return nil, err
+	}
+	b := buf[0]
+	if b == 3 {
+		return "ctrl-c", nil
+	}
+	if b == 13 || b == 10 {
+		return "enter", nil
+	}
+	if b == 9 {
+		return "tab", nil
+	}
+	if b == 127 || b == 8 {
+		return "backspace", nil
+	}
+	if b != 0x1b {
+		if b < utf8.RuneSelf {
+			return rune(b), nil
+		}
+		more := make([]byte, utf8.UTFMax)
+		more[0] = b
+		n := 1
+		for !utf8.FullRune(more[:n]) && n < len(more) {
+			if _, err := r.Read(more[n : n+1]); err != nil {
+				return nil, err
+			}
+			n++
+		}
+		ru, _ := utf8.DecodeRune(more[:n])
+		return ru, nil
+	}
+
+	seq := readEscape(r)
+	switch seq {
+	case "":
+		return "esc", nil
+	case "[A":
+		return "up", nil
+	case "[B":
+		return "down", nil
+	case "[5~":
+		return "pgup", nil
+	case "[6~":
+		return "pgdn", nil
+	case "[Z":
+		return "shift-tab", nil
+	}
+	if strings.HasPrefix(seq, "[<") && strings.HasSuffix(seq, "M") {
+		parts := strings.Split(strings.TrimSuffix(strings.TrimPrefix(seq, "[<"), "M"), ";")
+		if len(parts) == 3 {
+			var x, y int
+			fmt.Sscanf(parts[1], "%d", &x)
+			fmt.Sscanf(parts[2], "%d", &y)
+			return mouseEvent{x: x, y: y}, nil
+		}
+	}
+	return "esc", nil
+}
+
+func readEscape(r io.Reader) string {
+	buf := make([]byte, 0, 16)
+	tmp := make([]byte, 1)
+	deadline := time.Now().Add(25 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if file, ok := r.(*os.File); ok {
+			_ = syscallSetNonblock(file.Fd(), true)
+			n, err := file.Read(tmp)
+			_ = syscallSetNonblock(file.Fd(), false)
+			if err != nil || n == 0 {
+				time.Sleep(1 * time.Millisecond)
+				continue
+			}
+		} else if _, err := r.Read(tmp); err != nil {
+			break
+		}
+		buf = append(buf, tmp[0])
+		if (tmp[0] >= 'A' && tmp[0] <= 'Z') || tmp[0] == '~' || tmp[0] == 'M' || tmp[0] == 'm' {
+			break
+		}
+	}
+	return string(buf)
+}
+
+func syscallSetNonblock(fd uintptr, nonblocking bool) error {
+	return syscall.SetNonblock(int(fd), nonblocking)
+}
+
+func clear() {
+	fmt.Print("\x1b[2J\x1b[H")
+}
+
+func writeAt(x, y int, text string) {
+	fmt.Printf("\x1b[%d;%dH%s", y, x, text)
+}
+
+// Theme system constants and globals
+const (
+	reset  = "\x1b[0m"
+	bold   = "\x1b[1m"
+	dim    = "\x1b[2m"
+	italic = "\x1b[3m"
+)
+
+type Theme struct {
+	Name    string
+	Blue    string
+	Purple  string
+	Lavend  string
+	Cyan    string
+	Green   string
+	Yellow  string
+	Red     string
+	Fg      string
+	Comment string
+	Shadow  string
+	Gray    string
+	BgSel   string
+	BgBar   string
+	BgKey   string
+	BgCmd   string
+	BgPurp  string
+}
+
+var Themes = []Theme{
+	{
+		Name:    "Nord",
+		Blue:    "\x1b[38;2;136;192;208m",
+		Purple:  "\x1b[38;2;180;142;173m",
+		Lavend:  "\x1b[38;2;143;188;187m",
+		Cyan:    "\x1b[38;2;129;161;193m",
+		Green:   "\x1b[38;2;163;190;140m",
+		Yellow:  "\x1b[38;2;235;203;139m",
+		Red:     "\x1b[38;2;191;97;106m",
+		Fg:      "\x1b[38;2;236;239;244m",
+		Comment: "\x1b[38;2;216;222;233m",
+		Shadow:  "\x1b[38;2;46;52;64m",
+		Gray:    "\x1b[38;2;76;86;106m",
+		BgSel:   "\x1b[48;2;67;76;94m",
+		BgBar:   "\x1b[48;2;59;66;82m",
+		BgKey:   "\x1b[48;2;76;86;106m",
+		BgCmd:   "\x1b[48;2;46;61;50m",
+		BgPurp:  "\x1b[48;2;61;46;61m",
+	},
+	{
+		Name:    "Catppuccin Mocha",
+		Blue:    "\x1b[38;2;137;180;250m",
+		Purple:  "\x1b[38;2;203;166;247m",
+		Lavend:  "\x1b[38;2;180;190;254m",
+		Cyan:    "\x1b[38;2;148;226;213m",
+		Green:   "\x1b[38;2;166;227;161m",
+		Yellow:  "\x1b[38;2;249;226;175m",
+		Red:     "\x1b[38;2;243;139;168m",
+		Fg:      "\x1b[38;2;205;214;244m",
+		Comment: "\x1b[38;2;166;173;200m",
+		Shadow:  "\x1b[38;2;17;17;27m",
+		Gray:    "\x1b[38;2;88;91;112m",
+		BgSel:   "\x1b[48;2;49;50;68m",
+		BgBar:   "\x1b[48;2;24;24;37m",
+		BgKey:   "\x1b[48;2;69;71;90m",
+		BgCmd:   "\x1b[48;2;30;46;35m",
+		BgPurp:  "\x1b[48;2;46;30;46m",
+	},
+	{
+		Name:    "Tokyo Night",
+		Blue:    "\x1b[38;2;122;162;247m",
+		Purple:  "\x1b[38;2;187;154;247m",
+		Lavend:  "\x1b[38;2;157;180;252m",
+		Cyan:    "\x1b[38;2;0;224;228m",
+		Green:   "\x1b[38;2;158;206;106m",
+		Yellow:  "\x1b[38;2;224;175;104m",
+		Red:     "\x1b[38;2;247;118;142m",
+		Fg:      "\x1b[38;2;192;202;245m",
+		Comment: "\x1b[38;2;86;95;137m",
+		Shadow:  "\x1b[38;2;22;22;30m",
+		Gray:    "\x1b[38;2;56;74;104m",
+		BgSel:   "\x1b[48;2;47;56;91m",
+		BgBar:   "\x1b[48;2;26;27;38m",
+		BgKey:   "\x1b[48;2;65;72;104m",
+		BgCmd:   "\x1b[48;2;28;46;32m",
+		BgPurp:  "\x1b[48;2;43;28;46m",
+	},
+	{
+		Name:    "Dracula",
+		Blue:    "\x1b[38;2;139;233;253m",
+		Purple:  "\x1b[38;2;189;147;249m",
+		Lavend:  "\x1b[38;2;255;121;198m",
+		Cyan:    "\x1b[38;2;139;233;253m",
+		Green:   "\x1b[38;2;80;250;123m",
+		Yellow:  "\x1b[38;2;241;250;140m",
+		Red:     "\x1b[38;2;255;85;85m",
+		Fg:      "\x1b[38;2;248;248;242m",
+		Comment: "\x1b[38;2;98;114;164m",
+		Shadow:  "\x1b[38;2;24;25;37m",
+		Gray:    "\x1b[38;2;68;71;90m",
+		BgSel:   "\x1b[48;2;68;71;90m",
+		BgBar:   "\x1b[48;2;40;42;54m",
+		BgKey:   "\x1b[48;2;98;114;164m",
+		BgCmd:   "\x1b[48;2;30;46;35m",
+		BgPurp:  "\x1b[48;2;46;30;46m",
+	},
+	{
+		Name:    "GitHub Dark",
+		Blue:    "\x1b[38;2;88;166;255m",
+		Purple:  "\x1b[38;2;188;121;247m",
+		Lavend:  "\x1b[38;2;125;185;247m",
+		Cyan:    "\x1b[38;2;56;189;186m",
+		Green:   "\x1b[38;2;63;185;80m",
+		Yellow:  "\x1b[38;2;210;153;34m",
+		Red:     "\x1b[38;2;248;81;73m",
+		Fg:      "\x1b[38;2;230;237;243m",
+		Comment: "\x1b[38;2;139;148;158m",
+		Shadow:  "\x1b[38;2;13;17;23m",
+		Gray:    "\x1b[38;2;48;54;61m",
+		BgSel:   "\x1b[48;2;13;33;57m",
+		BgBar:   "\x1b[48;2;22;27;34m",
+		BgKey:   "\x1b[48;2;33;38;45m",
+		BgCmd:   "\x1b[48;2;20;38;24m",
+		BgPurp:  "\x1b[48;2;38;20;38m",
+	},
+}
+
+var (
+	tnBlue    string
+	tnPurple  string
+	tnLavend  string
+	tnCyan    string
+	tnGreen   string
+	tnYellow  string
+	tnRed     string
+	tnFg      string
+	tnComment string
+	tnShadow  string
+	tnGray    string
+
+	tnBgSel  string
+	tnBgBar  string
+	tnBgKey  string
+	tnBgCmd  string
+	tnBgPurp string
+)
+
+func defaultThemePath(configPath string) string {
+	return filepath.Join(filepath.Dir(configPath), ".termissh-theme")
+}
+
+func (a *app) applyTheme(idx int) {
+	if idx < 0 || idx >= len(Themes) {
+		idx = 0
+	}
+	a.activeTheme = idx
+	t := Themes[idx]
+	tnBlue = t.Blue
+	tnPurple = t.Purple
+	tnLavend = t.Lavend
+	tnCyan = t.Cyan
+	tnGreen = t.Green
+	tnYellow = t.Yellow
+	tnRed = t.Red
+	tnFg = t.Fg
+	tnComment = t.Comment
+	tnShadow = t.Shadow
+	tnGray = t.Gray
+	tnBgSel = t.BgSel
+	tnBgBar = t.BgBar
+	tnBgKey = t.BgKey
+	tnBgCmd = t.BgCmd
+	tnBgPurp = t.BgPurp
+}
+
+func (a *app) loadTheme() error {
+	data, err := os.ReadFile(a.themePath)
+	if os.IsNotExist(err) {
+		a.applyTheme(0) // Default to Nord
+		return nil
+	}
+	if err != nil {
+		a.applyTheme(0)
+		return err
+	}
+	name := strings.TrimSpace(string(data))
+	for i, t := range Themes {
+		if strings.EqualFold(t.Name, name) {
+			a.applyTheme(i)
+			return nil
+		}
+	}
+	a.applyTheme(0)
+	return nil
+}
+
+func (a *app) saveTheme() error {
+	name := Themes[a.activeTheme].Name
+	return os.WriteFile(a.themePath, []byte(name), 0o600)
+}
+
+func (a *app) cycleTheme() {
+	next := (a.activeTheme + 1) % len(Themes)
+	a.applyTheme(next)
+	_ = a.saveTheme()
+	a.message = fmt.Sprintf("Theme: %s (press 't' to cycle)", Themes[next].Name)
+}
+
+func style(text string, codes ...string) string {
+	return strings.Join(codes, "") + text + reset
+}
+
+func drawBox(x, y, width, height int, title string) {
+	if width < 4 || height < 3 {
+		return
+	}
+	top := "╭" + strings.Repeat("─", width-2) + "╮"
+	if title != "" && runeLen(title)+4 < width {
+		top = "╭─" + title + strings.Repeat("─", width-runeLen(title)-3) + "╮"
+	}
+	writeAt(x, y, style(top, dim))
+	for row := 1; row < height-1; row++ {
+		writeAt(x, y+row, style("│", dim))
+		writeAt(x+width-1, y+row, style("│", dim))
+	}
+	writeAt(x, y+height-1, style("╰"+strings.Repeat("─", width-2)+"╯", dim))
+}
+
+// gradientBar renders width copies of ch cycling through colors left-to-right.
+func gradientBar(width int, colors []string, ch rune) string {
+	if len(colors) == 0 || width <= 0 {
+		return ""
+	}
+	n := len(colors)
+	var b strings.Builder
+	for i := 0; i < width; i++ {
+		idx := (i * n) / max(width, 1)
+		if idx >= n {
+			idx = n - 1
+		}
+		b.WriteString(colors[idx])
+		b.WriteRune(ch)
+		b.WriteString(reset)
+	}
+	return b.String()
+}
+
+// gradientText colors each rune with sequential entries from colors.
+func gradientText(text string, colors []string) string {
+	if len(colors) == 0 {
+		return text
+	}
+	runes := []rune(text)
+	total := len(runes)
+	if total == 0 {
+		return ""
+	}
+	n := len(colors)
+	var b strings.Builder
+	for i, r := range runes {
+		idx := (i * n) / total
+		if idx >= n {
+			idx = n - 1
+		}
+		b.WriteString(colors[idx])
+		b.WriteString(bold)
+		b.WriteRune(r)
+		b.WriteString(reset)
+	}
+	return b.String()
+}
+
+// drawBoxWithShadow draws a box with a drop-shadow on the right and bottom edges.
+func drawBoxWithShadow(x, y, width, height int, title string) {
+	drawBox(x, y, width, height, title)
+	sh := style("░", tnShadow)
+	for dy := 1; dy <= height; dy++ {
+		writeAt(x+width, y+dy, sh)
+	}
+	writeAt(x+1, y+height, style(strings.Repeat("░", width), tnShadow))
+}
+
+// drawBoxAccent draws a box with a colored accent border and drop-shadow.
+func drawBoxAccent(x, y, width, height int, title, accentColor string) {
+	if width < 4 || height < 3 {
+		return
+	}
+	top := "╭" + strings.Repeat("─", width-2) + "╮"
+	if title != "" && runeLen(title)+4 < width {
+		top = "╭─" + title + strings.Repeat("─", width-runeLen(title)-3) + "╮"
+	}
+	writeAt(x, y, style(top, accentColor, bold))
+	for row := 1; row < height-1; row++ {
+		writeAt(x, y+row, style("│", accentColor))
+		writeAt(x+width-1, y+row, style("│", accentColor))
+	}
+	writeAt(x, y+height-1, style("╰"+strings.Repeat("─", width-2)+"╯", accentColor, bold))
+	sh := style("░", tnShadow)
+	for dy := 1; dy <= height; dy++ {
+		writeAt(x+width, y+dy, sh)
+	}
+	writeAt(x+1, y+height, style(strings.Repeat("░", width), tnShadow))
+}
+
+func searchPill(width int, value string, active bool) string {
+	prefix := " / "
+	content := prefix + value
+	content = truncate(content, width)
+	content = pad(content, width)
+	if active {
+		return style(content, tnBgSel, tnCyan, bold)
+	}
+	return style(content, tnBlue)
+}
+
+func metricLine(width int, label, value string) string {
+	labelW := min(13, max(8, width/4))
+	return style(pad(label, labelW), dim) + truncate(value, max(1, width-labelW))
+}
+
+func extraOptions(host HostEntry) []string {
+	skip := map[string]bool{
+		"hostname":     true,
+		"user":         true,
+		"port":         true,
+		"identityfile": true,
+	}
+	keys := make([]string, 0, len(host.RawOptions))
+	for key := range host.RawOptions {
+		if !skip[strings.ToLower(key)] {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	options := make([]string, 0, len(keys))
+	for _, key := range keys {
+		options = append(options, key+" "+host.RawOptions[key])
+	}
+	return options
+}
+
+func valueOr(value, fallback string) string {
+	if strings.TrimSpace(value) == "" {
+		return fallback
+	}
+	return value
+}
+
+func chip(text string, color string) string {
+	if color == dim {
+		return style(" "+text+" ", dim)
+	}
+	bg := tnBgBar
+	switch color {
+	case tnBlue:
+		bg = tnBgSel
+	case tnLavend, tnYellow:
+		bg = tnBgPurp
+	}
+	return style(" "+text+" ", color, bold, bg)
+}
+
+func actionBar(actions []string) string {
+	parts := make([]string, 0, len(actions))
+	for _, action := range actions {
+		before, after, ok := strings.Cut(action, " ")
+		if !ok {
+			parts = append(parts, chip(action, dim))
+			continue
+		}
+		parts = append(parts, style(" "+before+" ", tnYellow, bold, tnBgKey)+style(" "+after+" ", tnComment))
+	}
+	return strings.Join(parts, "  ")
+}
+
+func commandPreview(width int, command string) string {
+	label := style(" $ ", tnGreen, bold, tnBgCmd)
+	bodyWidth := max(1, width-visibleLen(label))
+	return label + style(pad(truncate(command, bodyWidth), bodyWidth), tnGreen, bold)
+}
+
+func toast(message string, width int) string {
+	return style(pad(truncate(" ◈ "+message, width), width), tnYellow, bold, tnBgKey)
+}
+
+func fieldLabel(label string, active bool) string {
+	if active {
+		return style(pad(label, 13), bold, tnCyan)
+	}
+	return style(pad(label, 13), tnComment)
+}
+
+func inputField(width int, value string, active bool, empty bool) string {
+	value = truncate(value, max(1, width-2))
+	content := " " + pad(value, max(1, width-2)) + " "
+	if active {
+		return style(content, tnBgSel, tnCyan, bold)
+	}
+	if empty {
+		return style(content, tnComment)
+	}
+	return content
+}
+
+func fieldHint(label string) string {
+	switch label {
+	case "Alias":
+		return "Name used by ssh, for example: prod-api"
+	case "HostName":
+		return "IP address or DNS name"
+	case "User":
+		return "Login user, optional when SSH default is enough"
+	case "Port":
+		return "Defaults to 22 when blank"
+	case "IdentityFile":
+		return "Private key path, optional"
+	}
+	return ""
+}
+
+func visibleLen(s string) int {
+	plainText := plain(s)
+	return runeLen(plainText)
+}
+
+func plain(s string) string {
+	var b strings.Builder
+	inEscape := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inEscape {
+			if c == 'm' {
+				inEscape = false
+			}
+			continue
+		}
+		if c == 0x1b {
+			inEscape = true
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func placeholder(label string) string {
+	switch label {
+	case "Alias":
+		return "prod"
+	case "HostName":
+		return "203.0.113.10"
+	case "User":
+		return "ubuntu"
+	case "Port":
+		return "22"
+	case "IdentityFile":
+		return "~/.ssh/id_ed25519"
+	}
+	return ""
+}
+
+func truncate(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if runeLen(s) <= width {
+		return s
+	}
+	runes := []rune(s)
+	if width == 1 {
+		return "…"
+	}
+	return string(runes[:width-1]) + "…"
+}
+
+func pad(s string, width int) string {
+	if runeLen(s) >= width {
+		return truncate(s, width)
+	}
+	return s + strings.Repeat(" ", width-runeLen(s))
+}
+
+func runeLen(s string) int {
+	return utf8.RuneCountInString(s)
+}
+
+func trimLastRune(s string) string {
+	if s == "" {
+		return s
+	}
+	_, size := utf8.DecodeLastRuneInString(s)
+	return s[:len(s)-size]
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
