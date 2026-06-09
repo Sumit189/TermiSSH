@@ -1,6 +1,21 @@
+<p align="center">
+  <img src="logo.png" width="180" alt="TermiSSH Logo" />
+</p>
+
 # TermiSSH
 
 A minimal Go terminal UI for managing `~/.ssh/config`, shaped like a compact terminal-native server manager.
+
+## Previews
+
+### Main Workspace
+![TermiSSH Inventory](screenshots/inventory.png)
+
+### Create/Edit Profile & Delete Configs from T-UI
+<p align="center">
+  <img src="screenshots/new_entry.png" width="49%" alt="Create SSH Entry Form" />
+  <img src="screenshots/delete-popup.png" width="49%" alt="Delete Confirmation Popup" />
+</p>
 
 ## Features
 
