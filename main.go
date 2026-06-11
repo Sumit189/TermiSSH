@@ -725,6 +725,14 @@ func (a *app) saveForm() {
 		IdentityFile: strings.TrimSpace(a.inputs[4].value),
 		RawOptions:   parseExtraOptions(a.inputs[5].value),
 	}
+	if err := validateHost(host); err != nil {
+		a.message = err.Error()
+		return
+	}
+	if !a.promptSaveInTUI() {
+		a.render()
+		return
+	}
 	if a.mode == modeEdit {
 		if err := UpdateHost(a.configPath, a.editAlias, host); err != nil {
 			a.message = err.Error()
@@ -1579,4 +1587,59 @@ func (a *app) writeFileWithSudoPrompt(path string, data []byte) error {
 	}
 
 	return nil
+}
+
+func (a *app) promptSaveInTUI() bool {
+	width, height := terminalSize()
+	modalW := 54
+	modalH := 7
+	x := (width - modalW) / 2
+	y := (height - modalH) / 2
+
+	// Draw border and fill background to overlay opaque
+	borderRight := strings.Repeat("─", modalW-16)
+	writeAt(x, y, style("╭─ ", tnGreen, bold)+style("Confirm Save", tnGreen, bold)+style(" "+borderRight+"╮", tnGreen, bold))
+
+	fill := strings.Repeat(" ", modalW-2)
+	for r := 1; r < modalH-1; r++ {
+		writeAt(x, y+r, style("│", tnGreen, bold)+fill+style("│", tnGreen, bold))
+	}
+
+	writeAt(x, y+modalH-1, style("╰"+strings.Repeat("─", modalW-2)+"╯", tnGreen, bold))
+
+	// Message content
+	msg := "Save changes to SSH configuration?"
+	writeAt(x+(modalW-visibleLen(msg))/2, y+3, msg)
+
+	// Buttons
+	buttons := style("[y]", tnGreen, bold)+style(" Yes (save)", tnComment) + "   " + style("[n]", tnRed, bold)+style(" No (cancel)", tnComment)
+	writeAt(x+(modalW-visibleLen(buttons))/2, y+5, buttons)
+
+	// Drop shadow
+	sh := style("░", tnShadow)
+	for dy := 1; dy <= modalH; dy++ {
+		writeAt(x+modalW, y+dy, sh)
+	}
+	writeAt(x+1, y+modalH, style(strings.Repeat("░", modalW), tnShadow))
+
+	// Read one key
+	for {
+		ev, err := readEvent(os.Stdin)
+		if err != nil {
+			return false
+		}
+		if r, ok := ev.(rune); ok {
+			if r == 'y' || r == 'Y' {
+				return true
+			}
+			if r == 'n' || r == 'N' {
+				return false
+			}
+		}
+		if s, ok := ev.(string); ok {
+			if s == "esc" {
+				return false
+			}
+		}
+	}
 }
