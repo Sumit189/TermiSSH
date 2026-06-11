@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -297,7 +298,7 @@ func (a *app) renderShell(width, height int) {
 
 	// Dark footer bar
 	writeAt(1, height-2, style(strings.Repeat(" ", width), tnBgBar))
-	footer := actionBar([]string{"Enter", "p pin", "n new", "e edit", "d del", "/ find", "t theme", "r reload", "q quit"})
+	footer := actionBar([]string{"Enter", "p pin", "n new", "e edit", "d del", "c check", "/ find", "t theme", "r reload", "q quit"})
 	if a.mode == modeSearch {
 		footer = actionBar([]string{"type", "Backspace", "Esc close", "Enter close"})
 	} else if a.mode == modeDeleteConfirm {
@@ -558,6 +559,8 @@ func (a *app) handleRune(r rune) {
 			a.deleteSelected()
 		case 'p':
 			a.togglePin()
+		case 'c':
+			a.checkConnection()
 		case '/':
 			a.mode = modeSearch
 		case 't':
@@ -1641,5 +1644,35 @@ func (a *app) promptSaveInTUI() bool {
 				return false
 			}
 		}
+	}
+}
+
+func (a *app) checkConnection() {
+	host := a.selectedHost()
+	if host == nil {
+		return
+	}
+	alias := host.Alias
+	address := host.HostName
+	if address == "" {
+		address = host.Alias
+	}
+	port := host.Port
+	if port == "" {
+		port = "22"
+	}
+	target := net.JoinHostPort(address, port)
+
+	a.message = fmt.Sprintf("Checking connection to %s (%s)...", alias, target)
+	a.render()
+
+	start := time.Now()
+	conn, err := net.DialTimeout("tcp", target, 800*time.Millisecond)
+	if err != nil {
+		a.message = fmt.Sprintf("Host %s is offline (timeout)", alias)
+	} else {
+		conn.Close()
+		duration := time.Since(start)
+		a.message = fmt.Sprintf("Host %s is online (%dms)", alias, duration.Milliseconds())
 	}
 }
