@@ -46,8 +46,9 @@ type app struct {
 }
 
 type field struct {
-	label string
-	value string
+	label  string
+	value  string
+	cursor int
 }
 
 type mouseEvent struct {
@@ -437,7 +438,7 @@ func (a *app) renderForm(width, height int) {
 			empty = true
 		}
 		writeAt(6, y, fieldLabel(label, i == a.active))
-		line := inputField(formW-24, value, i == a.active, empty)
+		line := inputField(formW-24, value, i == a.active, empty, input.cursor)
 		writeAt(22, y, line)
 	}
 
@@ -531,7 +532,8 @@ func (a *app) handleDeleteConfirmKey(key string) {
 func (a *app) handleRune(r rune) {
 	switch a.mode {
 	case modeAdd, modeEdit:
-		a.inputs[a.active].value += string(r)
+		activeField := &a.inputs[a.active]
+		activeField.value, activeField.cursor = insertRuneAt(activeField.value, r, activeField.cursor)
 	case modeSearch:
 		a.query += string(r)
 		a.applyFilter()
@@ -658,7 +660,21 @@ func (a *app) handleFormKey(key string) {
 			a.active = len(a.inputs) - 1
 		}
 	case "backspace":
-		a.inputs[a.active].value = trimLastRune(a.inputs[a.active].value)
+		activeField := &a.inputs[a.active]
+		activeField.value, activeField.cursor = deleteRuneAt(activeField.value, activeField.cursor)
+	case "left":
+		activeField := &a.inputs[a.active]
+		activeField.cursor--
+		if activeField.cursor < 0 {
+			activeField.cursor = 0
+		}
+	case "right":
+		activeField := &a.inputs[a.active]
+		runesLen := utf8.RuneCountInString(activeField.value)
+		activeField.cursor++
+		if activeField.cursor > runesLen {
+			activeField.cursor = runesLen
+		}
 	case "enter":
 		a.saveForm()
 	}
@@ -690,12 +706,12 @@ func (a *app) startEdit() {
 	a.pendingDelete = ""
 	a.active = 0
 	a.inputs = []field{
-		{label: "Alias", value: host.Alias},
-		{label: "HostName", value: host.HostName},
-		{label: "User", value: host.User},
-		{label: "Port", value: host.Port},
-		{label: "IdentityFile", value: host.IdentityFile},
-		{label: "Extra Options", value: formatExtraOptions(host.RawOptions)},
+		{label: "Alias", value: host.Alias, cursor: utf8.RuneCountInString(host.Alias)},
+		{label: "HostName", value: host.HostName, cursor: utf8.RuneCountInString(host.HostName)},
+		{label: "User", value: host.User, cursor: utf8.RuneCountInString(host.User)},
+		{label: "Port", value: host.Port, cursor: utf8.RuneCountInString(host.Port)},
+		{label: "IdentityFile", value: host.IdentityFile, cursor: utf8.RuneCountInString(host.IdentityFile)},
+		{label: "Extra Options", value: formatExtraOptions(host.RawOptions), cursor: utf8.RuneCountInString(formatExtraOptions(host.RawOptions))},
 	}
 	a.message = ""
 }
@@ -1271,14 +1287,25 @@ func fieldLabel(label string, active bool) string {
 	return style(pad(label, 13), tnComment)
 }
 
-func inputField(width int, value string, active bool, empty bool) string {
+func inputField(width int, value string, active bool, empty bool, cursor int) string {
 	if active {
 		if empty {
 			content := " " + pad(value, max(1, width-2)) + " "
 			return style(content, tnBgSel, tnComment, italic)
 		}
-		cursorVal := value + "█"
-		content := " " + pad(cursorVal, max(1, width-2)) + " "
+		runes := []rune(value)
+		if cursor < 0 {
+			cursor = 0
+		}
+		if cursor > len(runes) {
+			cursor = len(runes)
+		}
+		cursorRunes := make([]rune, 0, len(runes)+1)
+		cursorRunes = append(cursorRunes, runes[:cursor]...)
+		cursorRunes = append(cursorRunes, '█')
+		cursorRunes = append(cursorRunes, runes[cursor:]...)
+
+		content := " " + pad(string(cursorRunes), max(1, width-2)) + " "
 		return style(content, tnBgSel, tnCyan, bold)
 	}
 
@@ -1381,6 +1408,32 @@ func trimLastRune(s string) string {
 	}
 	_, size := utf8.DecodeLastRuneInString(s)
 	return s[:len(s)-size]
+}
+
+func insertRuneAt(s string, r rune, idx int) (string, int) {
+	runes := []rune(s)
+	if idx < 0 {
+		idx = 0
+	}
+	if idx > len(runes) {
+		idx = len(runes)
+	}
+	newRunes := make([]rune, 0, len(runes)+1)
+	newRunes = append(newRunes, runes[:idx]...)
+	newRunes = append(newRunes, r)
+	newRunes = append(newRunes, runes[idx:]...)
+	return string(newRunes), idx + 1
+}
+
+func deleteRuneAt(s string, idx int) (string, int) {
+	runes := []rune(s)
+	if idx <= 0 || idx > len(runes) {
+		return s, idx
+	}
+	newRunes := make([]rune, 0, len(runes)-1)
+	newRunes = append(newRunes, runes[:idx-1]...)
+	newRunes = append(newRunes, runes[idx:]...)
+	return string(newRunes), idx - 1
 }
 
 func min(a, b int) int {
