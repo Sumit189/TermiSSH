@@ -817,6 +817,10 @@ func readEvent(r io.Reader) (any, error) {
 		return "up", nil
 	case "[B":
 		return "down", nil
+	case "[C":
+		return "right", nil
+	case "[D":
+		return "left", nil
 	case "[5~":
 		return "pgup", nil
 	case "[6~":
@@ -833,7 +837,7 @@ func readEvent(r io.Reader) (any, error) {
 			return mouseEvent{x: x, y: y}, nil
 		}
 	}
-	return "esc", nil
+	return seq, nil
 }
 
 func readEscape(r io.Reader) string {
