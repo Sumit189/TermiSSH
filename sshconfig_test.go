@@ -241,3 +241,69 @@ func TestThemeSystem(t *testing.T) {
 		t.Fatalf("expected loaded theme index 1, got %d", a2.activeTheme)
 	}
 }
+
+func TestFileWriteHelperCalled(t *testing.T) {
+	called := false
+	var savedData []byte
+	var savedPath string
+
+	// Backup the original FileWriteHelper
+	oldHelper := FileWriteHelper
+	defer func() { FileWriteHelper = oldHelper }()
+
+	FileWriteHelper = func(path string, data []byte) error {
+		called = true
+		savedPath = path
+		savedData = data
+		return nil
+	}
+
+	path := filepath.Join(t.TempDir(), "config")
+	err := AppendHost(path, HostEntry{
+		Alias:    "test-helper",
+		HostName: "1.1.1.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !called {
+		t.Fatal("expected FileWriteHelper to be called")
+	}
+	if savedPath != path {
+		t.Errorf("expected path %q, got %q", path, savedPath)
+	}
+	if !strings.Contains(string(savedData), "Host test-helper") {
+		t.Errorf("expected data to contain host block, got:\n%s", string(savedData))
+	}
+}
+
+func TestExtraOptionsParsingAndFormatting(t *testing.T) {
+	input := "ProxyJump=bastion.company.com; ForwardAgent=yes; PubKeyAcceptedKeyTypes=ssh-rsa"
+	opts := parseExtraOptions(input)
+	if opts["ProxyJump"] != "bastion.company.com" || opts["ForwardAgent"] != "yes" || opts["PubKeyAcceptedKeyTypes"] != "ssh-rsa" {
+		t.Fatalf("unexpected parsed options: %#v", opts)
+	}
+
+	formatted := formatExtraOptions(opts)
+	expected := "ForwardAgent=yes; ProxyJump=bastion.company.com; PubKeyAcceptedKeyTypes=ssh-rsa"
+	if formatted != expected {
+		t.Fatalf("expected formatted string %q, got %q", expected, formatted)
+	}
+
+	host := HostEntry{
+		Alias:      "my-host",
+		HostName:   "1.2.3.4",
+		RawOptions: opts,
+	}
+	formattedHost := formatHost(host)
+	for _, line := range []string{
+		"  ForwardAgent yes",
+		"  ProxyJump bastion.company.com",
+		"  PubKeyAcceptedKeyTypes ssh-rsa",
+	} {
+		if !strings.Contains(formattedHost, line) {
+			t.Errorf("expected host block to contain %q, got:\n%s", line, formattedHost)
+		}
+	}
+}

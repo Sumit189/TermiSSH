@@ -34,9 +34,6 @@ func LoadFavorites(path string) (map[string]bool, error) {
 }
 
 func SaveFavorites(path string, favorites map[string]bool) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
 	aliases := make([]string, 0, len(favorites))
 	for alias, pinned := range favorites {
 		if pinned {
@@ -50,5 +47,5 @@ func SaveFavorites(path string, favorites map[string]bool) error {
 		b.WriteString(alias)
 		b.WriteByte('\n')
 	}
-	return os.WriteFile(path, []byte(b.String()), 0o600)
+	return FileWriteHelper(path, []byte(b.String()))
 }
