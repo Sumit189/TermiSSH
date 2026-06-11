@@ -174,6 +174,12 @@ func LoadHosts(path string) ([]HostEntry, error) {
 				return ParseHosts(file)
 			}
 		}
+		// If the error is a permission denied error, and the file does not exist,
+		// return an empty host list and nil error so the app starts up.
+		// Sudo fallback will handle the write/folder creation when a host is added.
+		if os.IsPermission(err) || strings.Contains(strings.ToLower(err.Error()), "permission denied") {
+			return nil, nil
+		}
 		return nil, err
 	}
 	file, err := os.Open(path)
