@@ -143,6 +143,16 @@ func defaultConfigPath() string {
 	return filepath.Join(home, ".ssh", "config")
 }
 
+func defaultFileWrite(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o600)
+}
+
+// FileWriteHelper is a callback hook that can be overridden to intercept file writes.
+var FileWriteHelper func(path string, data []byte) error = defaultFileWrite
+
 func ensureConfigFile(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -156,6 +166,14 @@ func ensureConfigFile(path string) error {
 
 func LoadHosts(path string) ([]HostEntry, error) {
 	if err := ensureConfigFile(path); err != nil {
+		// If creation/permissions fail but the file exists and is readable,
+		// we should still try to load the hosts.
+		if _, statErr := os.Stat(path); statErr == nil {
+			if file, openErr := os.Open(path); openErr == nil {
+				defer file.Close()
+				return ParseHosts(file)
+			}
+		}
 		return nil, err
 	}
 	file, err := os.Open(path)
@@ -238,22 +256,22 @@ func AppendHost(path string, host HostEntry) error {
 	if err := validateHost(host); err != nil {
 		return err
 	}
-	if err := ensureConfigFile(path); err != nil {
-		return err
-	}
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	if info, err := file.Stat(); err == nil && info.Size() > 0 {
-		if _, err := file.WriteString("\n"); err != nil {
+	var data []byte
+	var err error
+	if _, statErr := os.Stat(path); statErr == nil {
+		data, err = os.ReadFile(path)
+		if err != nil {
 			return err
 		}
 	}
-	_, err = file.WriteString(formatHost(host))
-	return err
+
+	content := string(data)
+	if len(content) > 0 && !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	content += formatHost(host)
+
+	return FileWriteHelper(path, []byte(content))
 }
 
 func UpdateHost(path, oldAlias string, host HostEntry) error {
@@ -271,11 +289,11 @@ func DeleteHost(path, alias string) error {
 }
 
 func rewriteHost(path, alias string, replacement *HostEntry) error {
-	if err := ensureConfigFile(path); err != nil {
-		return err
-	}
 	data, err := os.ReadFile(path)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("host %q not found", alias)
+		}
 		return err
 	}
 	blocks := splitConfigBlocks(string(data))
@@ -307,7 +325,7 @@ func rewriteHost(path, alias string, replacement *HostEntry) error {
 	if output != "" {
 		output += "\n"
 	}
-	return os.WriteFile(path, []byte(output), 0o600)
+	return FileWriteHelper(path, []byte(output))
 }
 
 func splitConfigBlocks(config string) []string {
@@ -388,5 +406,57 @@ func formatHost(host HostEntry) string {
 	if strings.TrimSpace(host.IdentityFile) != "" {
 		fmt.Fprintf(&b, "  IdentityFile %s\n", strings.TrimSpace(host.IdentityFile))
 	}
+
+	// Format all extra options alphabetically
+	var keys []string
+	for k := range host.RawOptions {
+		kl := strings.ToLower(k)
+		if kl == "hostname" || kl == "user" || kl == "port" || kl == "identityfile" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		fmt.Fprintf(&b, "  %s %s\n", k, host.RawOptions[k])
+	}
+
 	return b.String()
+}
+
+func parseExtraOptions(input string) map[string]string {
+	opts := make(map[string]string)
+	pairs := strings.Split(input, ";")
+	for _, pair := range pairs {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		before, after, ok := strings.Cut(pair, "=")
+		if ok {
+			k := strings.TrimSpace(before)
+			v := strings.TrimSpace(after)
+			if k != "" && v != "" {
+				opts[k] = v
+			}
+		}
+	}
+	return opts
+}
+
+func formatExtraOptions(opts map[string]string) string {
+	var parts []string
+	var keys []string
+	for k := range opts {
+		kl := strings.ToLower(k)
+		if kl == "hostname" || kl == "user" || kl == "port" || kl == "identityfile" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%s", k, opts[k]))
+	}
+	return strings.Join(parts, "; ")
 }

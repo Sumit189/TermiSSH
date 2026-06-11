@@ -66,6 +66,7 @@ func main() {
 		themePath:     defaultThemePath(configPath),
 		favorites:     make(map[string]bool),
 	}
+	FileWriteHelper = a.writeFileWithSudoPrompt
 	if err := a.loadTheme(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -174,10 +175,10 @@ func (a *app) applyFilter() {
 
 func (a *app) render() {
 	width, height := terminalSize()
-	if width < 82 || height < 22 {
+	if width < 82 || height < 24 {
 		clear()
 		writeAt(2, 2, style("◆ ", tnYellow, bold)+style("TermiSSH", tnCyan, bold))
-		writeAt(2, 4, style("Terminal too small — ", dim)+style(fmt.Sprintf("%d×%d", width, height), tnRed, bold)+style(" (need 82×22)", dim))
+		writeAt(2, 4, style("Terminal too small — ", dim)+style(fmt.Sprintf("%d×%d", width, height), tnRed, bold)+style(" (need 82×24)", dim))
 		return
 	}
 	clear()
@@ -424,10 +425,10 @@ func (a *app) renderForm(width, height int) {
 	writeAt(3, 5, style("Build a clean SSH profile. Required fields are Alias and HostName.", dim, italic))
 
 	formW := min(82, width-6)
-	formH := min(19, height-8)
+	formH := 15
 	drawBoxAccent(3, 7, formW, formH, boxTitle, accent)
 	for i, input := range a.inputs {
-		y := 10 + i*3
+		y := 9 + i*2
 		label := input.label
 		value := input.value
 		empty := false
@@ -438,8 +439,12 @@ func (a *app) renderForm(width, height int) {
 		writeAt(6, y, fieldLabel(label, i == a.active))
 		line := inputField(formW-24, value, i == a.active, empty)
 		writeAt(22, y, line)
-		writeAt(22, y+1, style(fieldHint(label), dim))
 	}
+
+	// Draw active hint at the bottom inside the box
+	activeInput := a.inputs[a.active]
+	hintY := 7 + formH - 2
+	writeAt(6, hintY, style("Hint: ", bold, accent)+style(fieldHint(activeInput.label), dim))
 
 	footer := actionBar([]string{"Tab next", "Shift+Tab prev", "Enter save", "Esc cancel"})
 	writeAt(1, height-2, style(strings.Repeat(" ", width), tnBgBar))
@@ -474,18 +479,28 @@ func (a *app) handle(event any) {
 }
 
 func (a *app) handleMouse(ev mouseEvent) {
-	if a.mode != modeList {
+	if a.mode == modeList {
+		panelTop := 4
+		rowStart := panelTop + 6
+		if ev.y < rowStart {
+			return
+		}
+		idx := a.scroll + (ev.y-rowStart)/2
+		if idx >= 0 && idx < len(a.filtered) {
+			a.selected = idx
+			a.connect()
+		}
 		return
 	}
-	panelTop := 4
-	rowStart := panelTop + 6
-	if ev.y < rowStart {
-		return
-	}
-	idx := a.scroll + (ev.y-rowStart)/2
-	if idx >= 0 && idx < len(a.filtered) {
-		a.selected = idx
-		a.connect()
+
+	if a.mode == modeAdd || a.mode == modeEdit {
+		for i := 0; i < len(a.inputs); i++ {
+			y := 9 + i*2
+			if ev.y == y || ev.y == y+1 {
+				a.active = i
+				break
+			}
+		}
 	}
 }
 
@@ -587,8 +602,14 @@ func (a *app) togglePin() {
 
 func (a *app) handleListKey(key string) {
 	switch key {
-	case "ctrl-c", "esc":
+	case "ctrl-c":
 		a.quit = true
+	case "esc":
+		if a.query != "" {
+			a.query = ""
+			a.applyFilter()
+			a.message = "search cleared"
+		}
 	case "up":
 		a.pendingDelete = ""
 		if a.selected > 0 {
@@ -639,10 +660,6 @@ func (a *app) handleFormKey(key string) {
 	case "backspace":
 		a.inputs[a.active].value = trimLastRune(a.inputs[a.active].value)
 	case "enter":
-		if a.active < len(a.inputs)-1 {
-			a.active++
-			return
-		}
 		a.saveForm()
 	}
 }
@@ -658,6 +675,7 @@ func (a *app) startAdd() {
 		{label: "User"},
 		{label: "Port"},
 		{label: "IdentityFile"},
+		{label: "Extra Options"},
 	}
 	a.message = ""
 }
@@ -677,6 +695,7 @@ func (a *app) startEdit() {
 		{label: "User", value: host.User},
 		{label: "Port", value: host.Port},
 		{label: "IdentityFile", value: host.IdentityFile},
+		{label: "Extra Options", value: formatExtraOptions(host.RawOptions)},
 	}
 	a.message = ""
 }
@@ -688,6 +707,7 @@ func (a *app) saveForm() {
 		User:         strings.TrimSpace(a.inputs[2].value),
 		Port:         strings.TrimSpace(a.inputs[3].value),
 		IdentityFile: strings.TrimSpace(a.inputs[4].value),
+		RawOptions:   parseExtraOptions(a.inputs[5].value),
 	}
 	if a.mode == modeEdit {
 		if err := UpdateHost(a.configPath, a.editAlias, host); err != nil {
@@ -1049,7 +1069,7 @@ func (a *app) loadTheme() error {
 
 func (a *app) saveTheme() error {
 	name := Themes[a.activeTheme].Name
-	return os.WriteFile(a.themePath, []byte(name), 0o600)
+	return FileWriteHelper(a.themePath, []byte(name))
 }
 
 func (a *app) cycleTheme() {
@@ -1248,13 +1268,19 @@ func fieldLabel(label string, active bool) string {
 }
 
 func inputField(width int, value string, active bool, empty bool) string {
-	value = truncate(value, max(1, width-2))
-	content := " " + pad(value, max(1, width-2)) + " "
 	if active {
+		if empty {
+			content := " " + pad(value, max(1, width-2)) + " "
+			return style(content, tnBgSel, tnComment, italic)
+		}
+		cursorVal := value + "█"
+		content := " " + pad(cursorVal, max(1, width-2)) + " "
 		return style(content, tnBgSel, tnCyan, bold)
 	}
+
+	content := " " + pad(value, max(1, width-2)) + " "
 	if empty {
-		return style(content, tnComment)
+		return style(content, tnComment, italic)
 	}
 	return content
 }
@@ -1271,6 +1297,8 @@ func fieldHint(label string) string {
 		return "Defaults to 22 when blank"
 	case "IdentityFile":
 		return "Private key path, optional"
+	case "Extra Options":
+		return "Semicolon separated Key=Value pairs, e.g. ProxyJump=bastion; ForwardAgent=yes"
 	}
 	return ""
 }
@@ -1312,6 +1340,8 @@ func placeholder(label string) string {
 		return "22"
 	case "IdentityFile":
 		return "~/.ssh/id_ed25519"
+	case "Extra Options":
+		return "ProxyJump=bastion.company.com; ForwardAgent=yes"
 	}
 	return ""
 }
@@ -1361,4 +1391,135 @@ func max(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func (a *app) promptSudoInTUI(path string) bool {
+	width, height := terminalSize()
+	modalW := 54
+	modalH := 7
+	x := (width - modalW) / 2
+	y := (height - modalH) / 2
+
+	// Draw border and fill background to overlay opaque
+	borderRight := strings.Repeat("─", modalW-20)
+	writeAt(x, y, style("╭─ ", tnRed, bold)+style("Permission Denied", tnRed, bold)+style(" "+borderRight+"╮", tnRed, bold))
+
+	fill := strings.Repeat(" ", modalW-2)
+	for r := 1; r < modalH-1; r++ {
+		writeAt(x, y+r, style("│", tnRed, bold)+fill+style("│", tnRed, bold))
+	}
+
+	writeAt(x, y+modalH-1, style("╰"+strings.Repeat("─", modalW-2)+"╯", tnRed, bold))
+
+	// Message content
+	msg1 := "Permission denied writing config."
+	writeAt(x+(modalW-visibleLen(msg1))/2, y+2, msg1)
+
+	msg2 := "Would you like to retry using sudo?"
+	writeAt(x+(modalW-visibleLen(msg2))/2, y+3, msg2)
+
+	// Buttons
+	buttons := style("[y]", tnGreen, bold)+style(" Yes (sudo)", tnComment) + "   " + style("[n]", tnRed, bold)+style(" No (cancel)", tnComment)
+	writeAt(x+(modalW-visibleLen(buttons))/2, y+5, buttons)
+
+	// Drop shadow
+	sh := style("░", tnShadow)
+	for dy := 1; dy <= modalH; dy++ {
+		writeAt(x+modalW, y+dy, sh)
+	}
+	writeAt(x+1, y+modalH, style(strings.Repeat("░", modalW), tnShadow))
+
+	// Read one key
+	for {
+		ev, err := readEvent(os.Stdin)
+		if err != nil {
+			return false
+		}
+		if r, ok := ev.(rune); ok {
+			if r == 'y' || r == 'Y' {
+				return true
+			}
+			if r == 'n' || r == 'N' {
+				return false
+			}
+		}
+		if s, ok := ev.(string); ok {
+			if s == "esc" {
+				return false
+			}
+		}
+	}
+}
+
+func (a *app) writeFileWithSudoPrompt(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	// Try writing normally first
+	if err := os.MkdirAll(dir, 0o700); err == nil {
+		if err := os.WriteFile(path, data, 0o600); err == nil {
+			return nil
+		}
+	}
+
+	// We got an error writing normally. Prompt user for sudo using TUI popup!
+	if !a.promptSudoInTUI(path) {
+		return fmt.Errorf("permission denied (cancelled)")
+	}
+
+	// 1. Temporarily restore the terminal (close alternate screen/raw mode)
+	a.closeTerminal()
+	defer func() {
+		// Re-enter raw mode and alternate screen
+		state, err := makeRaw(os.Stdin.Fd())
+		if err == nil {
+			a.termState = state
+		}
+		fmt.Print("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
+	}()
+
+	fmt.Printf("\n[TermiSSH] Saving changes using sudo...\n")
+
+	// Create a temporary file
+	tempFile, err := os.CreateTemp("", "termissh-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temp file: %v", err)
+	}
+	tempPath := tempFile.Name()
+	defer os.Remove(tempPath)
+
+	if _, err := tempFile.Write(data); err != nil {
+		tempFile.Close()
+		return fmt.Errorf("failed to write to temp file: %v", err)
+	}
+	if err := tempFile.Close(); err != nil {
+		return fmt.Errorf("failed to close temp file: %v", err)
+	}
+
+	// Ensure parent directory exists using sudo
+	mkdirCmd := exec.Command("sudo", "mkdir", "-p", dir)
+	mkdirCmd.Stdin = os.Stdin
+	mkdirCmd.Stdout = os.Stdout
+	mkdirCmd.Stderr = os.Stderr
+	if err := mkdirCmd.Run(); err != nil {
+		return fmt.Errorf("sudo mkdir failed: %v", err)
+	}
+
+	// Copy the temp file to the destination using sudo cp
+	cpCmd := exec.Command("sudo", "cp", tempPath, path)
+	cpCmd.Stdin = os.Stdin
+	cpCmd.Stdout = os.Stdout
+	cpCmd.Stderr = os.Stderr
+	if err := cpCmd.Run(); err != nil {
+		return fmt.Errorf("sudo cp failed: %v", err)
+	}
+
+	// Change file permissions to 0600 using sudo chmod
+	chmodCmd := exec.Command("sudo", "chmod", "600", path)
+	chmodCmd.Stdin = os.Stdin
+	chmodCmd.Stdout = os.Stdout
+	chmodCmd.Stderr = os.Stderr
+	if err := chmodCmd.Run(); err != nil {
+		return fmt.Errorf("sudo chmod failed: %v", err)
+	}
+
+	return nil
 }
