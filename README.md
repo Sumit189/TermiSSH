@@ -31,14 +31,30 @@ A minimal Go terminal UI for managing `~/.ssh/config`, shaped like a compact ter
 
 ## Installation
 
-### 1. Download
+### Homebrew (recommended)
+
+```sh
+brew tap Sumit189/termissh
+brew install termissh
+```
+
+Homebrew 6 asks you to trust a third-party tap the first time; if it does, run
+`brew trust sumit189/termissh` and install again. Upgrade with
+`brew upgrade termissh`, or follow `main` with `brew install --HEAD termissh`.
+
+<sub>Not in homebrew-core: that requires an OSI-approved license, and TermiSSH
+is PolyForm Noncommercial.</sub>
+
+### Manual install
+
+#### 1. Download
 Download the pre-compiled binary matching your platform from the [GitHub Releases](https://github.com/Sumit189/TermiSSH/releases) page:
 *   **macOS (Intel / Apple Silicon):** `termissh-darwin-amd64` / `termissh-darwin-arm64`
 *   **Linux (Intel / ARM):** `termissh-linux-amd64` / `termissh-linux-arm64`
 
 *(macOS users: Run `xattr -d com.apple.quarantine termissh-*` after downloading to clear security flags).*
 
-### 2. Install
+#### 2. Install
 Choose **one** of the options below:
 
 *   **Option A: Installer Script (Recommended)**
