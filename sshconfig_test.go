@@ -207,18 +207,18 @@ func TestThemeSystem(t *testing.T) {
 		themePath: tempThemePath,
 	}
 
-	// 1. Loading with no file should default to Nord (idx 0)
+	// 1. Loading with no file should default to Dark Knight (idx 0)
 	if err := a.loadTheme(); err != nil {
 		t.Fatal(err)
 	}
 	if a.activeTheme != 0 {
 		t.Fatalf("expected default theme index 0, got %d", a.activeTheme)
 	}
-	if Themes[a.activeTheme].Name != "Nord" {
-		t.Fatalf("expected default theme Nord, got %s", Themes[a.activeTheme].Name)
+	if Themes[a.activeTheme].Name != batTheme {
+		t.Fatalf("expected default theme %s, got %s", batTheme, Themes[a.activeTheme].Name)
 	}
 	if tnBlue != Themes[0].Blue {
-		t.Fatalf("expected blue variable to be Nord Blue, got %q", tnBlue)
+		t.Fatalf("expected blue variable to be the default theme's Blue, got %q", tnBlue)
 	}
 
 	// 2. Cycle theme
@@ -226,8 +226,8 @@ func TestThemeSystem(t *testing.T) {
 	if a.activeTheme != 1 {
 		t.Fatalf("expected cycled theme index 1, got %d", a.activeTheme)
 	}
-	if Themes[a.activeTheme].Name != "Catppuccin Mocha" {
-		t.Fatalf("expected Catppuccin Mocha theme, got %s", Themes[a.activeTheme].Name)
+	if Themes[a.activeTheme].Name != "Nord" {
+		t.Fatalf("expected Nord theme, got %s", Themes[a.activeTheme].Name)
 	}
 
 	// 3. Reload from file

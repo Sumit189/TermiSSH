@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -44,6 +46,7 @@ type app struct {
 	termState     *termios
 	quit          bool
 	connectTo     string
+	phase         float64
 	editAlias     string
 	pendingDelete string
 }
@@ -161,13 +164,28 @@ func (a *app) run() error {
 	}
 	defer a.closeTerminal()
 
+	a.playIntro()
+
+	a.render()
 	for !a.quit && a.connectTo == "" {
-		a.render()
-		event, err := readEvent(os.Stdin)
+		// Only an animated theme pays for frames; every other one waits.
+		timeout := time.Second
+		if a.animated() {
+			timeout = backdropFrame
+		}
+		event, ok, err := readEventTimeout(os.Stdin, timeout)
 		if err != nil {
 			return err
 		}
-		a.handle(event)
+		if ok {
+			a.handle(event)
+		} else {
+			if !a.animated() {
+				continue
+			}
+			a.phase += backdropStep
+		}
+		a.render()
 	}
 	return nil
 }
@@ -181,12 +199,14 @@ func (a *app) openTerminal() error {
 		return err
 	}
 	a.termState = state
-	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
+	out.WriteString("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
+	flush()
 	return nil
 }
 
 func (a *app) closeTerminal() {
-	fmt.Print("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
+	out.WriteString("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
+	flush()
 	restore(os.Stdin.Fd(), a.termState)
 }
 
@@ -231,6 +251,7 @@ func (a *app) applyFilter() {
 }
 
 func (a *app) render() {
+	defer flush()
 	width, height := terminalSize()
 	if width < 82 || height < 24 {
 		clear()
@@ -239,6 +260,7 @@ func (a *app) render() {
 		return
 	}
 	clear()
+	resetOccupancy(width, height)
 
 	if a.mode == modeAdd || a.mode == modeEdit {
 		a.renderForm(width, height)
@@ -251,6 +273,9 @@ func (a *app) render() {
 	if a.mode == modeDeleteConfirm {
 		a.renderDeleteConfirmModal(width, height)
 	}
+
+	// Drawn last so it can see which cells the interface left empty.
+	a.renderBackdrop(width, height)
 }
 
 func (a *app) renderDeleteConfirmModal(width, height int) {
@@ -353,7 +378,7 @@ func (a *app) renderShell(width, height int) {
 
 	// Dark footer bar
 	writeAt(1, height-2, style(strings.Repeat(" ", width), tnBgBar))
-	footer := actionBar([]string{"Enter connect", "s sftp", "f tunnel", "x run", "n new", "e edit", "/ find", "? keys", "q quit"})
+	footer := actionBar([]string{"Enter connect", "n new", "e edit", "d del", "g tags", "/ find", "? keys", "q quit"})
 	if a.mode == modeSearch {
 		footer = actionBar([]string{"type", "Backspace", "Esc close", "Enter close"})
 	} else if a.mode == modeDeleteConfirm {
@@ -917,7 +942,37 @@ func readEvent(r io.Reader) (any, error) {
 	if _, err := r.Read(buf[:]); err != nil {
 		return nil, err
 	}
-	b := buf[0]
+	return decodeEvent(buf[0], r)
+}
+
+// readEventTimeout waits up to timeout for a keystroke, polling instead of
+// blocking so the caller can animate in between. Deliberately not a background
+// goroutine: a reader parked on stdin would steal keystrokes from ssh once we
+// hand the terminal over on connect.
+func readEventTimeout(f *os.File, timeout time.Duration) (any, bool, error) {
+	var buf [1]byte
+	deadline := time.Now().Add(timeout)
+	for {
+		_ = syscallSetNonblock(f.Fd(), true)
+		n, err := f.Read(buf[:])
+		_ = syscallSetNonblock(f.Fd(), false)
+		if n > 0 {
+			// Decode against the real *os.File so escape sequences keep their
+			// own non-blocking read path.
+			event, err := decodeEvent(buf[0], f)
+			return event, true, err
+		}
+		if err != nil && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EWOULDBLOCK) && !os.IsTimeout(err) {
+			return nil, false, err
+		}
+		if !time.Now().Before(deadline) {
+			return nil, false, nil
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func decodeEvent(b byte, r io.Reader) (any, error) {
 	if b == 3 {
 		return "ctrl-c", nil
 	}
@@ -1006,12 +1061,62 @@ func syscallSetNonblock(fd uintptr, nonblocking bool) error {
 	return syscall.SetNonblock(int(fd), nonblocking)
 }
 
+// Frames are built in a buffer and flushed once. One syscall per redraw
+// instead of one per writeAt, which is what keeps the animated theme from
+// tearing.
+var out = bufio.NewWriterSize(os.Stdout, 1<<16)
+
+func flush() { _ = out.Flush() }
+
 func clear() {
-	fmt.Print("\x1b[2J\x1b[H")
+	out.WriteString("\x1b[2J\x1b[H")
+}
+
+// Occupancy records which cells the interface claimed this frame so the
+// background layer can settle into the gaps instead of being punched full of
+// holes. Claims are padded sideways by textMargin: a watermark that butts
+// straight up against a letter reads as corruption rather than as depth.
+const textMargin = 2
+
+var (
+	occW, occH int
+	occupied   []bool
+)
+
+func resetOccupancy(width, height int) {
+	if width != occW || height != occH {
+		occW, occH, occupied = width, height, make([]bool, width*height)
+		return
+	}
+	for i := range occupied {
+		occupied[i] = false
+	}
+}
+
+func cellFree(x, y int) bool {
+	if x < 1 || x > occW || y < 1 || y > occH {
+		return false
+	}
+	return !occupied[(y-1)*occW+(x-1)]
+}
+
+// writeAtRaw emits without claiming cells. The background layer uses it: if it
+// marked occupancy, each glyph would block its own neighbours and the logo
+// would come out as a dotted lattice instead of a shape.
+func writeAtRaw(x, y int, text string) {
+	fmt.Fprintf(out, "\x1b[%d;%dH%s", y, x, text)
 }
 
 func writeAt(x, y int, text string) {
-	fmt.Printf("\x1b[%d;%dH%s", y, x, text)
+	writeAtRaw(x, y, text)
+	if y < 1 || y > occH {
+		return
+	}
+	for i, n := -textMargin, visibleLen(text)+textMargin; i < n; i++ {
+		if cx := x + i; cx >= 1 && cx <= occW {
+			occupied[(y-1)*occW+(cx-1)] = true
+		}
+	}
 }
 
 // Theme system constants and globals
@@ -1043,6 +1148,29 @@ type Theme struct {
 }
 
 var Themes = []Theme{
+	{
+		// Dark Knight: black and grey do the work; yellow is an accent, not a
+		// wash. The emblem is a small yellow mark on a black suit, so yellow is
+		// rationed to the brand, pins and key caps — everything structural stays
+		// neutral, which is what lets the yellow read at all.
+		Name:    "Dark Knight",
+		Blue:    "\x1b[38;2;126;132;140m", // neutral steel: frames, headers, rules
+		Purple:  "\x1b[38;2;160;154;171m", // grey-violet: tags
+		Lavend:  "\x1b[38;2;184;190;198m",
+		Cyan:    "\x1b[38;2;191;197;204m", // lifted grey: the active channel
+		Green:   "\x1b[38;2;111;168;111m", // nominal
+		Yellow:  "\x1b[38;2;255;212;0m",   // bat yellow: brand, pins, key caps
+		Red:     "\x1b[38;2;217;83;79m",   // alarm
+		Fg:      "\x1b[38;2;232;232;232m", // neutral white
+		Comment: "\x1b[38;2;138;143;150m",
+		Shadow:  "\x1b[38;2;0;0;0m",    // true black
+		Gray:    "\x1b[38;2;46;50;54m", // seams
+		BgSel:   "\x1b[48;2;14;15;17m", // surfaces sit just off black so the
+		BgBar:   "\x1b[48;2;8;9;10m",   // theme reads black; the terminal's own
+		BgKey:   "\x1b[48;2;28;30;33m", // background still shows through
+		BgCmd:   "\x1b[48;2;12;20;12m",
+		BgPurp:  "\x1b[48;2;18;17;21m",
+	},
 	{
 		Name:    "Nord",
 		Blue:    "\x1b[38;2;136;192;208m",
@@ -1199,6 +1327,9 @@ func (a *app) loadTheme() error {
 		return err
 	}
 	name := strings.TrimSpace(string(data))
+	if name == "Batcave" {
+		name = batTheme // renamed; keep anyone's saved choice working
+	}
 	for i, t := range Themes {
 		if strings.EqualFold(t.Name, name) {
 			a.applyTheme(i)
@@ -1615,6 +1746,7 @@ func (a *app) promptSaveInTUI() bool {
 
 	// Read one key
 	for {
+		flush()
 		ev, err := readEvent(os.Stdin)
 		if err != nil {
 			return false

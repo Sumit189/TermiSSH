@@ -48,6 +48,7 @@ func (a *app) promptText(title, label, initial string) (string, bool) {
 		writeAt(x+3, y+4, inputField(w-6, plain(shown), true, value == "", cursor))
 		writeAt(x+3, y+6, style("Enter", tnGreen, bold)+style(" confirm  ", tnComment)+style("Esc", tnRed, bold)+style(" cancel", tnComment))
 
+		flush()
 		event, err := readEvent(os.Stdin)
 		if err != nil {
 			return "", false
@@ -129,6 +130,7 @@ func (a *app) showHelp() {
 		}
 		writeAt(x+3, y+h-2, style(truncate("Your ~/.ssh/config is the source of truth — edits keep its comments and layout.", w-6), dim, italic))
 
+		flush()
 		event, err := readEvent(os.Stdin)
 		if err != nil {
 			return

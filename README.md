@@ -23,7 +23,7 @@ A minimal Go terminal UI for managing `~/.ssh/config`, shaped like a compact ter
 - Split-pane interface with a host list and selected-host detail view
 - Lazy search by alias, host/IP, user, port, identity file, destination, or raw SSH options
 - Pin favorites so they stay at the top across runs
-- Dynamic Theme Customization: 24-bit True Color support with five premium themes built-in (Nord as default, Catppuccin Mocha, Tokyo Night, Dracula, and GitHub Dark)
+- Dynamic Theme Customization: 24-bit True Color support with six premium themes built-in (Dark Knight as default — black and grey with yellow rationed to the emblem and key caps, opening with a 3D bat spinning on its axis — plus Nord, Catppuccin Mocha, Tokyo Night, Dracula and GitHub Dark)
 - Add new SSH entries from the TUI
 - Press `Enter` to connect with `ssh <alias>`
 - Click a host row to connect in terminals that support SGR mouse events
@@ -155,7 +155,7 @@ Press `?` in the app for this list.
 
 **Other**
 
-- `t`: cycle color themes
+- `t`: cycle color themes — a bat silhouette turns slowly behind the interface in every one
 - `?`: help
 - `q`: quit
 
