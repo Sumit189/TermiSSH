@@ -392,6 +392,42 @@ func TestTagSearchIsExactNotFuzzy(t *testing.T) {
 	}
 }
 
+// A config symlinked into a dotfiles repo must keep its link and receive the
+// edit at the target: an atomic rename onto the link would replace it.
+func TestWriteFollowsSymlinkedConfig(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "tracked_ssh_config")
+	link := filepath.Join(dir, "config")
+	if err := os.WriteFile(real, []byte("Host existing\n  HostName 10.0.0.1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := AppendHost(link, HostEntry{Alias: "added", HostName: "10.0.0.2"}); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("the symlink was replaced by a regular file")
+	}
+	tracked, err := os.ReadFile(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(tracked), "Host added") {
+		t.Fatalf("edit never reached the symlink target:\n%s", tracked)
+	}
+	if _, err := os.Stat(real + ".termissh.bak"); err != nil {
+		t.Fatalf("backup should sit beside the real file: %v", err)
+	}
+}
+
 func TestLoadHostsDoesNotCreateAnything(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nested", "config")
 	hosts, err := LoadHosts(path)

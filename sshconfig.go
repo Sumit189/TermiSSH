@@ -202,7 +202,18 @@ func defaultConfigPath() string {
 
 // atomicWrite replaces path via a temp file + rename, so an interrupted or
 // failed write can never truncate the original. Existing permissions are kept.
+// resolveTarget follows symlinks so a write lands on the real file. Renaming a
+// temp file onto a symlink would replace the link itself — silently detaching a
+// config that is symlinked into a dotfiles repo and dropping the edit.
+func resolveTarget(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return path // does not exist yet: we are creating it
+}
+
 func atomicWrite(path string, data []byte) error {
+	path = resolveTarget(path)
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -232,6 +243,7 @@ func atomicWrite(path string, data []byte) error {
 // writeConfig keeps a copy of the previous ssh config next to it before
 // replacing it, so a bad edit is always recoverable.
 func writeConfig(path string, data []byte) error {
+	path = resolveTarget(path) // keep the backup beside the real file
 	if old, err := os.ReadFile(path); err == nil {
 		_ = os.WriteFile(path+".termissh.bak", old, 0o600)
 	}
