@@ -42,8 +42,9 @@ Homebrew 6 asks you to trust a third-party tap the first time; if it does, run
 `brew trust sumit189/termissh` and install again. Upgrade with
 `brew upgrade termissh`, or follow `main` with `brew install --HEAD termissh`.
 
-<sub>Not in homebrew-core: that requires an OSI-approved license, and TermiSSH
-is PolyForm Noncommercial.</sub>
+<sub>Not in homebrew-core: that needs 30 forks / 30 watchers / 75 stars, plus a
+<a href="https://wiki.debian.org/DFSGLicenses">DFSG-compatible</a> license —
+PolyForm Noncommercial restricts commercial use, so it does not qualify.</sub>
 
 ### Manual install
 
