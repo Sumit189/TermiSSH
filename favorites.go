@@ -47,5 +47,5 @@ func SaveFavorites(path string, favorites map[string]bool) error {
 		b.WriteString(alias)
 		b.WriteByte('\n')
 	}
-	return FileWriteHelper(path, []byte(b.String()))
+	return atomicWrite(path, []byte(b.String()))
 }

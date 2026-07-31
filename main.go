@@ -28,10 +28,12 @@ type app struct {
 	configPath    string
 	favoritesPath string
 	themePath     string
+	historyPath   string
 	activeTheme   int
 	hosts         []HostEntry
 	filtered      []HostEntry
 	favorites     map[string]bool
+	history       map[string]time.Time
 	selected      int
 	scroll        int
 	query         string
@@ -57,18 +59,52 @@ type mouseEvent struct {
 	y int
 }
 
+// version is overridden at build time: -ldflags "-X main.version=1.2.0".
+var version = "dev"
+
+const usage = `TermiSSH — a manager for your ~/.ssh/config.
+
+Usage:
+  termissh              browse, search and manage your hosts
+  termissh <search>     open with the list already filtered
+  termissh <path>       manage a config file other than ~/.ssh/config
+
+Options:
+  -h, --help            show this help
+  -v, --version         show the version
+
+Press ? inside the app for the key bindings.
+`
+
 func main() {
-	configPath := defaultConfigPath()
+	// `termissh` opens the list; `termissh db` opens it already filtered to
+	// "db". An argument that names a real file is still treated as the config
+	// to manage, which is how this flag-less CLI has always worked.
+	configPath, query := defaultConfigPath(), ""
 	if len(os.Args) > 1 {
-		configPath = os.Args[1]
+		switch os.Args[1] {
+		case "-h", "--help", "help":
+			fmt.Print(usage)
+			return
+		case "-v", "--version", "version":
+			fmt.Println("termissh " + version)
+			return
+		}
+		if _, err := os.Stat(os.Args[1]); err == nil {
+			configPath = os.Args[1]
+		} else {
+			query = strings.Join(os.Args[1:], " ")
+		}
 	}
 	a := &app{
 		configPath:    configPath,
 		favoritesPath: defaultFavoritesPath(configPath),
 		themePath:     defaultThemePath(configPath),
+		historyPath:   defaultHistoryPath(configPath),
 		favorites:     make(map[string]bool),
+		history:       make(map[string]time.Time),
+		query:         query,
 	}
-	FileWriteHelper = a.writeFileWithSudoPrompt
 	if err := a.loadTheme(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -77,6 +113,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	// History only orders the list: a broken sidecar must never stop the app
+	// from showing hosts.
+	a.history, _ = LoadHistory(a.historyPath)
 	if err := a.load(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -117,13 +156,10 @@ func (a *app) loadFavorites() error {
 }
 
 func (a *app) run() error {
-	state, err := makeRaw(os.Stdin.Fd())
-	if err != nil {
+	if err := a.openTerminal(); err != nil {
 		return err
 	}
-	a.termState = state
 	defer a.closeTerminal()
-	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
 
 	for !a.quit && a.connectTo == "" {
 		a.render()
@@ -133,6 +169,19 @@ func (a *app) run() error {
 		}
 		a.handle(event)
 	}
+	return nil
+}
+
+// openTerminal and closeTerminal are a matched pair: raw mode + alternate
+// screen + mouse tracking on, then all of it off again. Any feature that hands
+// the terminal to another program brackets it with these.
+func (a *app) openTerminal() error {
+	state, err := makeRaw(os.Stdin.Fd())
+	if err != nil {
+		return err
+	}
+	a.termState = state
+	fmt.Print("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
 	return nil
 }
 
@@ -161,6 +210,12 @@ func (a *app) applyFilter() {
 		}
 		if results[i].score != results[j].score {
 			return results[i].score > results[j].score
+		}
+		// Same relevance: the host you used most recently is the one you
+		// probably want, so it wins over alphabetical order.
+		leftUsed, rightUsed := a.history[results[i].host.Alias], a.history[results[j].host.Alias]
+		if !leftUsed.Equal(rightUsed) {
+			return leftUsed.After(rightUsed)
 		}
 		return strings.ToLower(results[i].host.Alias) < strings.ToLower(results[j].host.Alias)
 	})
@@ -224,7 +279,7 @@ func (a *app) renderDeleteConfirmModal(width, height int) {
 	writeAt(x+(modalW-aliasLen)/2, y+3, aliasText)
 
 	// Buttons
-	buttons := style("[y]", tnRed, bold)+style(" Delete", tnComment) + "   " + style("[n]", tnGreen, bold)+style(" Cancel", tnComment)
+	buttons := style("[y]", tnRed, bold) + style(" Delete", tnComment) + "   " + style("[n]", tnGreen, bold) + style(" Cancel", tnComment)
 	writeAt(x+(modalW-visibleLen(buttons))/2, y+5, buttons)
 
 	// High-fidelity drop shadow
@@ -298,7 +353,7 @@ func (a *app) renderShell(width, height int) {
 
 	// Dark footer bar
 	writeAt(1, height-2, style(strings.Repeat(" ", width), tnBgBar))
-	footer := actionBar([]string{"Enter", "p pin", "n new", "e edit", "d del", "c check", "/ find", "t theme", "r reload", "q quit"})
+	footer := actionBar([]string{"Enter connect", "s sftp", "f tunnel", "x run", "n new", "e edit", "/ find", "? keys", "q quit"})
 	if a.mode == modeSearch {
 		footer = actionBar([]string{"type", "Backspace", "Esc close", "Enter close"})
 	} else if a.mode == modeDeleteConfirm {
@@ -334,6 +389,10 @@ func (a *app) renderHostRow(x, y, width int, host HostEntry, selected bool) {
 		writeAt(x, y+1, style(pad("  "+truncate(host.Destination(), width-4), width), tnBgSel, tnBlue))
 		writeAt(x, y+2, style(pad("  ↵ connect", width), tnBgSel, tnComment))
 		return
+	}
+	if len(host.Tags) > 0 {
+		tags := truncate(strings.Join(host.Tags, " "), max(6, width/3))
+		nameLine = style(pin, pinStyle) + " " + style(truncate(host.Alias, max(4, aliasW-visibleLen(tags)-2)), bold, tnFg) + " " + style(tags, tnPurple)
 	}
 	writeAt(x, y, nameLine)
 	writeAt(x, y+1, userLine)
@@ -371,9 +430,14 @@ func (a *app) renderDetails(x, y, width int, maxH int) {
 	}
 	writeAt(x, y+14, metricLine(width, "Port", valueOr(host.Port, "22")))
 	writeAt(x, y+16, metricLine(width, "Identity", valueOr(host.IdentityFile, "default agent/key")))
+	writeAt(x, y+18, metricLine(width, "Last used", lastUsed(a.history[host.Alias])))
+	optionY := y + 21
+	if len(host.Tags) > 0 {
+		writeAt(x, y+20, metricLine(width, "Tags", strings.Join(host.Tags, ", ")))
+		optionY = y + 23
+	}
 
-	optionY := y + 19
-	if maxH >= 25 {
+	if maxH >= optionY-y+6 {
 		options := extraOptions(*host)
 		writeAt(x, optionY, style("SSH options", bold, tnBlue))
 		if len(options) > 0 {
@@ -427,10 +491,11 @@ func (a *app) renderForm(width, height int) {
 	writeAt(3, 5, style("Build a clean SSH profile. Required fields are Alias and HostName.", dim, italic))
 
 	formW := min(82, width-6)
-	formH := 15
+	spacing := formSpacing(height, len(a.inputs))
+	formH := (len(a.inputs)-1)*spacing + 5
 	drawBoxAccent(3, 7, formW, formH, boxTitle, accent)
 	for i, input := range a.inputs {
-		y := 9 + i*2
+		y := 9 + i*spacing
 		label := input.label
 		value := input.value
 		empty := false
@@ -455,6 +520,15 @@ func (a *app) renderForm(width, height int) {
 		isDanger := strings.Contains(strings.ToLower(a.message), "failed") || strings.Contains(strings.ToLower(a.message), "error")
 		writeAt(3, height-4, toast(a.message, width-6, isDanger))
 	}
+}
+
+// formSpacing gives each field a blank line when the terminal is tall enough,
+// and packs them one per row when it is not. Keeps the box above the footer.
+func formSpacing(height, fields int) int {
+	if 7+(fields-1)*2+5 <= height-4 {
+		return 2
+	}
+	return 1
 }
 
 func (a *app) clampScroll(visibleRows int) {
@@ -496,9 +570,10 @@ func (a *app) handleMouse(ev mouseEvent) {
 	}
 
 	if a.mode == modeAdd || a.mode == modeEdit {
+		_, height := terminalSize()
+		spacing := formSpacing(height, len(a.inputs))
 		for i := 0; i < len(a.inputs); i++ {
-			y := 9 + i*2
-			if ev.y == y || ev.y == y+1 {
+			if y := 9 + i*spacing; ev.y >= y && ev.y < y+spacing {
 				a.active = i
 				break
 			}
@@ -555,12 +630,18 @@ func (a *app) handleRune(r rune) {
 			a.startAdd()
 		case 'e':
 			a.startEdit()
+		case 'y':
+			a.duplicateHost()
 		case 'd':
 			a.deleteSelected()
 		case 'p':
 			a.togglePin()
 		case 'c':
 			a.checkConnection()
+		case 'g':
+			a.editTags()
+		case '?':
+			a.showHelp()
 		case '/':
 			a.mode = modeSearch
 		case 't':
@@ -683,18 +764,18 @@ func (a *app) handleFormKey(key string) {
 	}
 }
 
+// formLabels is the single source of truth for the edit form; the order here
+// is the order saveForm reads them back in.
+var formLabels = []string{"Alias", "HostName", "User", "Port", "IdentityFile", "Jump Host", "Tags", "Extra Options"}
+
 func (a *app) startAdd() {
 	a.mode = modeAdd
 	a.editAlias = ""
 	a.pendingDelete = ""
 	a.active = 0
-	a.inputs = []field{
-		{label: "Alias"},
-		{label: "HostName"},
-		{label: "User"},
-		{label: "Port"},
-		{label: "IdentityFile"},
-		{label: "Extra Options"},
+	a.inputs = make([]field, len(formLabels))
+	for i, label := range formLabels {
+		a.inputs[i] = field{label: label}
 	}
 	a.message = ""
 }
@@ -707,26 +788,54 @@ func (a *app) startEdit() {
 	a.mode = modeEdit
 	a.editAlias = host.Alias
 	a.pendingDelete = ""
-	a.active = 0
-	a.inputs = []field{
-		{label: "Alias", value: host.Alias, cursor: utf8.RuneCountInString(host.Alias)},
-		{label: "HostName", value: host.HostName, cursor: utf8.RuneCountInString(host.HostName)},
-		{label: "User", value: host.User, cursor: utf8.RuneCountInString(host.User)},
-		{label: "Port", value: host.Port, cursor: utf8.RuneCountInString(host.Port)},
-		{label: "IdentityFile", value: host.IdentityFile, cursor: utf8.RuneCountInString(host.IdentityFile)},
-		{label: "Extra Options", value: formatExtraOptions(host.RawOptions), cursor: utf8.RuneCountInString(formatExtraOptions(host.RawOptions))},
-	}
+	a.startAdd()
+	a.mode = modeEdit
+	a.fillForm(*host)
 	a.message = ""
 }
 
+// fillForm loads a host into the form. ProxyJump is lifted out of RawOptions
+// so a jump host is a labelled field instead of hand-written option syntax.
+func (a *app) fillForm(host HostEntry) {
+	options := make(map[string]string, len(host.RawOptions))
+	jump := ""
+	for key, value := range host.RawOptions {
+		if strings.EqualFold(key, "ProxyJump") {
+			jump = value
+			continue
+		}
+		options[key] = value
+	}
+	values := []string{
+		host.Alias, host.HostName, host.User, host.Port, host.IdentityFile,
+		jump, strings.Join(host.Tags, ", "), formatExtraOptions(options),
+	}
+	for i := range a.inputs {
+		if i < len(values) {
+			a.inputs[i].value = values[i]
+			a.inputs[i].cursor = utf8.RuneCountInString(values[i])
+		}
+	}
+}
+
 func (a *app) saveForm() {
+	options := parseExtraOptions(a.inputs[7].value)
+	for key := range options {
+		if strings.EqualFold(key, "ProxyJump") {
+			delete(options, key) // the Jump Host field owns this option
+		}
+	}
+	if jump := strings.TrimSpace(a.inputs[5].value); jump != "" {
+		options["ProxyJump"] = jump
+	}
 	host := HostEntry{
 		Alias:        strings.TrimSpace(a.inputs[0].value),
 		HostName:     strings.TrimSpace(a.inputs[1].value),
 		User:         strings.TrimSpace(a.inputs[2].value),
 		Port:         strings.TrimSpace(a.inputs[3].value),
 		IdentityFile: strings.TrimSpace(a.inputs[4].value),
-		RawOptions:   parseExtraOptions(a.inputs[5].value),
+		Tags:         splitTags(a.inputs[6].value),
+		RawOptions:   options,
 	}
 	if err := validateHost(host); err != nil {
 		a.message = err.Error()
@@ -794,10 +903,12 @@ func (a *app) executeDelete() {
 }
 
 func (a *app) connect() {
-	if len(a.filtered) == 0 {
+	host := a.selectedHost()
+	if host == nil {
 		return
 	}
-	a.connectTo = a.filtered[a.selected].Alias
+	a.recordConnection(host.Alias)
+	a.connectTo = sshTarget(*host)
 	a.closeTerminal()
 }
 
@@ -1100,7 +1211,7 @@ func (a *app) loadTheme() error {
 
 func (a *app) saveTheme() error {
 	name := Themes[a.activeTheme].Name
-	return FileWriteHelper(a.themePath, []byte(name))
+	return atomicWrite(a.themePath, []byte(name))
 }
 
 func (a *app) cycleTheme() {
@@ -1339,8 +1450,12 @@ func fieldHint(label string) string {
 		return "Defaults to 22 when blank"
 	case "IdentityFile":
 		return "Private key path, optional"
+	case "Jump Host":
+		return "Connect via this host first — written as ProxyJump"
+	case "Tags":
+		return "Comma separated groups; search with #tag to filter"
 	case "Extra Options":
-		return "Semicolon separated Key=Value pairs, e.g. ProxyJump=bastion; ForwardAgent=yes"
+		return "Semicolon separated Key=Value pairs, e.g. ForwardAgent=yes"
 	}
 	return ""
 }
@@ -1382,8 +1497,12 @@ func placeholder(label string) string {
 		return "22"
 	case "IdentityFile":
 		return "~/.ssh/id_ed25519"
+	case "Jump Host":
+		return "bastion.company.com"
+	case "Tags":
+		return "work, db"
 	case "Extra Options":
-		return "ProxyJump=bastion.company.com; ForwardAgent=yes"
+		return "ForwardAgent=yes; ServerAliveInterval=60"
 	}
 	return ""
 }
@@ -1461,137 +1580,6 @@ func max(a, b int) int {
 	return b
 }
 
-func (a *app) promptSudoInTUI(path string) bool {
-	width, height := terminalSize()
-	modalW := 54
-	modalH := 7
-	x := (width - modalW) / 2
-	y := (height - modalH) / 2
-
-	// Draw border and fill background to overlay opaque
-	borderRight := strings.Repeat("─", modalW-20)
-	writeAt(x, y, style("╭─ ", tnRed, bold)+style("Permission Denied", tnRed, bold)+style(" "+borderRight+"╮", tnRed, bold))
-
-	fill := strings.Repeat(" ", modalW-2)
-	for r := 1; r < modalH-1; r++ {
-		writeAt(x, y+r, style("│", tnRed, bold)+fill+style("│", tnRed, bold))
-	}
-
-	writeAt(x, y+modalH-1, style("╰"+strings.Repeat("─", modalW-2)+"╯", tnRed, bold))
-
-	// Message content
-	msg1 := "Permission denied writing config."
-	writeAt(x+(modalW-visibleLen(msg1))/2, y+2, msg1)
-
-	msg2 := "Would you like to retry using sudo?"
-	writeAt(x+(modalW-visibleLen(msg2))/2, y+3, msg2)
-
-	// Buttons
-	buttons := style("[y]", tnGreen, bold)+style(" Yes (sudo)", tnComment) + "   " + style("[n]", tnRed, bold)+style(" No (cancel)", tnComment)
-	writeAt(x+(modalW-visibleLen(buttons))/2, y+5, buttons)
-
-	// Drop shadow
-	sh := style("░", tnShadow)
-	for dy := 1; dy <= modalH; dy++ {
-		writeAt(x+modalW, y+dy, sh)
-	}
-	writeAt(x+1, y+modalH, style(strings.Repeat("░", modalW), tnShadow))
-
-	// Read one key
-	for {
-		ev, err := readEvent(os.Stdin)
-		if err != nil {
-			return false
-		}
-		if r, ok := ev.(rune); ok {
-			if r == 'y' || r == 'Y' {
-				return true
-			}
-			if r == 'n' || r == 'N' {
-				return false
-			}
-		}
-		if s, ok := ev.(string); ok {
-			if s == "esc" {
-				return false
-			}
-		}
-	}
-}
-
-func (a *app) writeFileWithSudoPrompt(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	// Try writing normally first
-	if err := os.MkdirAll(dir, 0o700); err == nil {
-		if err := os.WriteFile(path, data, 0o600); err == nil {
-			return nil
-		}
-	}
-
-	// We got an error writing normally. Prompt user for sudo using TUI popup!
-	if !a.promptSudoInTUI(path) {
-		return fmt.Errorf("permission denied (cancelled)")
-	}
-
-	// 1. Temporarily restore the terminal (close alternate screen/raw mode)
-	a.closeTerminal()
-	defer func() {
-		// Re-enter raw mode and alternate screen
-		state, err := makeRaw(os.Stdin.Fd())
-		if err == nil {
-			a.termState = state
-		}
-		fmt.Print("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
-	}()
-
-	fmt.Printf("\n[TermiSSH] Saving changes using sudo...\n")
-
-	// Create a temporary file
-	tempFile, err := os.CreateTemp("", "termissh-*")
-	if err != nil {
-		return fmt.Errorf("failed to create temp file: %v", err)
-	}
-	tempPath := tempFile.Name()
-	defer os.Remove(tempPath)
-
-	if _, err := tempFile.Write(data); err != nil {
-		tempFile.Close()
-		return fmt.Errorf("failed to write to temp file: %v", err)
-	}
-	if err := tempFile.Close(); err != nil {
-		return fmt.Errorf("failed to close temp file: %v", err)
-	}
-
-	// Ensure parent directory exists using sudo
-	mkdirCmd := exec.Command("sudo", "mkdir", "-p", dir)
-	mkdirCmd.Stdin = os.Stdin
-	mkdirCmd.Stdout = os.Stdout
-	mkdirCmd.Stderr = os.Stderr
-	if err := mkdirCmd.Run(); err != nil {
-		return fmt.Errorf("sudo mkdir failed: %v", err)
-	}
-
-	// Copy the temp file to the destination using sudo cp
-	cpCmd := exec.Command("sudo", "cp", tempPath, path)
-	cpCmd.Stdin = os.Stdin
-	cpCmd.Stdout = os.Stdout
-	cpCmd.Stderr = os.Stderr
-	if err := cpCmd.Run(); err != nil {
-		return fmt.Errorf("sudo cp failed: %v", err)
-	}
-
-	// Change file permissions to 0600 using sudo chmod
-	chmodCmd := exec.Command("sudo", "chmod", "600", path)
-	chmodCmd.Stdin = os.Stdin
-	chmodCmd.Stdout = os.Stdout
-	chmodCmd.Stderr = os.Stderr
-	if err := chmodCmd.Run(); err != nil {
-		return fmt.Errorf("sudo chmod failed: %v", err)
-	}
-
-	return nil
-}
-
 func (a *app) promptSaveInTUI() bool {
 	width, height := terminalSize()
 	modalW := 54
@@ -1615,7 +1603,7 @@ func (a *app) promptSaveInTUI() bool {
 	writeAt(x+(modalW-visibleLen(msg))/2, y+3, msg)
 
 	// Buttons
-	buttons := style("[y]", tnGreen, bold)+style(" Yes (save)", tnComment) + "   " + style("[n]", tnRed, bold)+style(" No (cancel)", tnComment)
+	buttons := style("[y]", tnGreen, bold) + style(" Yes (save)", tnComment) + "   " + style("[n]", tnRed, bold) + style(" No (cancel)", tnComment)
 	writeAt(x+(modalW-visibleLen(buttons))/2, y+5, buttons)
 
 	// Drop shadow

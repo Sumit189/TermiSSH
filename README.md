@@ -98,7 +98,14 @@ go build -o termissh
 go run .
 ```
 
-Use a custom config path for testing:
+Open the list already filtered:
+
+```sh
+termissh db
+```
+
+Use a custom config path for testing (an argument that is an existing file is
+treated as the config, anything else as a search):
 
 ```sh
 go run . /tmp/ssh-config
@@ -106,20 +113,55 @@ go run . /tmp/ssh-config
 
 ## Keys
 
-- `Up` / `Down`: move selection
-- `/`: search
-- `p`: pin/unpin selected host
-- `t`: cycle color themes (persisted to `.termissh-theme` in the same directory as config)
+Press `?` in the app for this list.
+
+**Find**
+
+- `/`: search name, user, host, key and options
+- `#tag`: inside search, show only hosts carrying that tag
+- `Up` / `Down`, `PgUp` / `PgDn`: move selection — `Esc` clears the search
+
+**Connect**
+
+- `Enter`: run `ssh` for the selected host
+- `c`: check whether the host is reachable
+
+**Manage**
+
 - `n`: new entry
 - `e`: edit selected host
-- `d`: delete selected host, press twice to confirm
+- `y`: duplicate selected host
+- `d`: delete selected host
+- `g`: edit tags
+- `p`: pin/unpin selected host
 - `r`: reload config
-- `Enter`: connect
-- `q`: quit
-- In the new-entry form, `Tab` moves fields and `Enter` saves from the last field.
 
-Favorites are stored next to the SSH config in `.termissh-favorites`.
-Themes choice is stored next to the SSH config in `.termissh-theme`.
+**Other**
+
+- `t`: cycle color themes
+- `?`: help
+- `q`: quit
+
+In the entry form, `Tab` moves between fields and `Enter` saves.
+
+## How your config is treated
+
+TermiSSH manages `~/.ssh/config`; it is not an SSH client. It never rewrites
+the whole file — editing a host touches only the directives that changed, so
+comments, blank lines, indentation, `Key=value` syntax, `Match` blocks and
+repeated directives are left exactly as you wrote them. Writes are atomic
+(temp file plus rename) and the previous contents are kept in
+`config.termissh.bak`.
+
+Tags are stored as a `#tags: work, db` comment inside the host block, so
+grouping travels with the config file itself. Nothing else about your setup is
+duplicated in a database: your config is the source of truth.
+
+Sidecar files, all next to the SSH config:
+
+- `.termissh-favorites`: pinned hosts
+- `.termissh-theme`: chosen theme
+- `.termissh-history`: last-connected times, used to order equally relevant hosts
 
 ## Contributing
 

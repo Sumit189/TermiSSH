@@ -17,7 +17,52 @@ type HostEntry struct {
 	User         string
 	Port         string
 	IdentityFile string
+	Tags         []string
 	RawOptions   map[string]string
+}
+
+// Tags live in the Host block as a "#tags: work, db" comment. ssh ignores
+// comments, so grouping travels with the config file itself — no sidecar to
+// lose, and it survives being synced or committed with your dotfiles.
+const tagPrefix = "#tags:"
+
+func parseTagComment(line string) ([]string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "#") {
+		return nil, false
+	}
+	body := strings.TrimSpace(strings.TrimPrefix(trimmed, "#"))
+	if !strings.HasPrefix(strings.ToLower(body), "tags:") {
+		return nil, false
+	}
+	return splitTags(body[len("tags:"):]), true
+}
+
+func splitTags(value string) []string {
+	var tags []string
+	seen := make(map[string]bool)
+	for _, tag := range strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
+		tag = strings.ToLower(strings.TrimSpace(tag))
+		if tag != "" && !seen[tag] {
+			seen[tag] = true
+			tags = append(tags, tag)
+		}
+	}
+	sort.Strings(tags)
+	return tags
+}
+
+func formatTags(tags []string) string {
+	return tagPrefix + " " + strings.Join(tags, ", ")
+}
+
+func (h HostEntry) HasTag(tag string) bool {
+	for _, candidate := range h.Tags {
+		if candidate == tag {
+			return true
+		}
+	}
+	return false
 }
 
 func (h HostEntry) Destination() string {
@@ -36,7 +81,18 @@ func (h HostEntry) Match(query string) bool {
 }
 
 func (h HostEntry) SearchScore(query string) int {
-	tokens := searchTokens(query)
+	// A "#tag" token is an exact filter, not fuzzy text: "#prod" must never
+	// match a host merely because its name contains those letters.
+	var tokens []string
+	for _, token := range strings.Fields(strings.TrimSpace(query)) {
+		if tag := strings.ToLower(strings.TrimPrefix(token, "#")); strings.HasPrefix(token, "#") && tag != "" {
+			if !h.HasTag(tag) {
+				return 0
+			}
+			continue
+		}
+		tokens = append(tokens, searchTokens(token)...)
+	}
 	if len(tokens) == 0 {
 		return 1
 	}
@@ -65,6 +121,7 @@ func (h HostEntry) SearchScore(query string) int {
 
 func (h HostEntry) searchFields() []string {
 	fields := []string{h.Alias, h.HostName, h.User, h.Destination(), h.Port, h.IdentityFile}
+	fields = append(fields, h.Tags...)
 	keys := make([]string, 0, len(h.RawOptions))
 	for key := range h.RawOptions {
 		keys = append(keys, key)
@@ -143,47 +200,52 @@ func defaultConfigPath() string {
 	return filepath.Join(home, ".ssh", "config")
 }
 
-func defaultFileWrite(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+// atomicWrite replaces path via a temp file + rename, so an interrupted or
+// failed write can never truncate the original. Existing permissions are kept.
+func atomicWrite(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o600)
-}
-
-// FileWriteHelper is a callback hook that can be overridden to intercept file writes.
-var FileWriteHelper func(path string, data []byte) error = defaultFileWrite
-
-func ensureConfigFile(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+	mode := os.FileMode(0o600)
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
 	}
-	file, err := os.OpenFile(path, os.O_CREATE, 0o600)
+	tmp, err := os.CreateTemp(dir, ".termissh-*")
 	if err != nil {
 		return err
 	}
-	return file.Close()
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), mode); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
-func LoadHosts(path string) ([]HostEntry, error) {
-	if err := ensureConfigFile(path); err != nil {
-		// If creation/permissions fail but the file exists and is readable,
-		// we should still try to load the hosts.
-		if _, statErr := os.Stat(path); statErr == nil {
-			if file, openErr := os.Open(path); openErr == nil {
-				defer file.Close()
-				return ParseHosts(file)
-			}
-		}
-		// If the error is a permission denied error, and the file does not exist,
-		// return an empty host list and nil error so the app starts up.
-		// Sudo fallback will handle the write/folder creation when a host is added.
-		if os.IsPermission(err) || strings.Contains(strings.ToLower(err.Error()), "permission denied") {
-			return nil, nil
-		}
-		return nil, err
+// writeConfig keeps a copy of the previous ssh config next to it before
+// replacing it, so a bad edit is always recoverable.
+func writeConfig(path string, data []byte) error {
+	if old, err := os.ReadFile(path); err == nil {
+		_ = os.WriteFile(path+".termissh.bak", old, 0o600)
 	}
+	return atomicWrite(path, data)
+}
+
+// LoadHosts reads the config. A missing file is not an error; it is just an
+// empty host list. Reading never creates or modifies anything.
+func LoadHosts(path string) ([]HostEntry, error) {
 	file, err := os.Open(path)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	defer file.Close()
@@ -197,7 +259,15 @@ func ParseHosts(r io.Reader) ([]HostEntry, error) {
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			if tags, ok := parseTagComment(line); ok {
+				for _, idx := range current {
+					hosts[idx].Tags = tags
+				}
+			}
 			continue
 		}
 		key, value, ok := splitOption(line)
@@ -262,22 +332,20 @@ func AppendHost(path string, host HostEntry) error {
 	if err := validateHost(host); err != nil {
 		return err
 	}
-	var data []byte
-	var err error
-	if _, statErr := os.Stat(path); statErr == nil {
-		data, err = os.ReadFile(path)
-		if err != nil {
-			return err
-		}
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
 
 	content := string(data)
-	if len(content) > 0 && !strings.HasSuffix(content, "\n") {
-		content += "\n"
+	for _, sep := range []string{"\n", "\n\n"} { // blank line between blocks
+		if len(content) > 0 && !strings.HasSuffix(content, sep) {
+			content += "\n"
+		}
 	}
 	content += formatHost(host)
 
-	return FileWriteHelper(path, []byte(content))
+	return writeConfig(path, []byte(content))
 }
 
 func UpdateHost(path, oldAlias string, host HostEntry) error {
@@ -319,7 +387,7 @@ func rewriteHost(path, alias string, replacement *HostEntry) error {
 		if replacement == nil {
 			blocks = append(blocks[:i], blocks[i+1:]...)
 		} else {
-			blocks[i] = formatHost(*replacement)
+			blocks[i] = applyHost(block, *replacement)
 		}
 		changed = true
 		break
@@ -327,32 +395,140 @@ func rewriteHost(path, alias string, replacement *HostEntry) error {
 	if !changed {
 		return fmt.Errorf("host %q not found", alias)
 	}
-	output := strings.TrimRight(strings.Join(blocks, "\n"), "\n")
-	if output != "" {
+	output := strings.Join(blocks, "\n")
+	if output != "" && !strings.HasSuffix(output, "\n") {
 		output += "\n"
 	}
-	return FileWriteHelper(path, []byte(output))
+	return writeConfig(path, []byte(output))
 }
 
+// splitConfigBlocks partitions the file so that strings.Join(blocks, "\n")
+// reproduces it byte for byte: untouched blocks stay exactly as the user wrote
+// them, blank lines and all.
 func splitConfigBlocks(config string) []string {
-	lines := strings.Split(config, "\n")
 	var blocks []string
 	var current []string
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(strings.ToLower(trimmed), "host ") && len(current) > 0 {
-			blocks = append(blocks, strings.TrimRight(strings.Join(current, "\n"), "\n"))
+	for _, line := range strings.Split(config, "\n") {
+		if startsBlock(line) && len(current) > 0 {
+			blocks = append(blocks, strings.Join(current, "\n"))
 			current = nil
 		}
 		current = append(current, line)
 	}
 	if len(current) > 0 {
-		block := strings.TrimRight(strings.Join(current, "\n"), "\n")
-		if strings.TrimSpace(block) != "" {
-			blocks = append(blocks, block)
-		}
+		blocks = append(blocks, strings.Join(current, "\n"))
 	}
 	return blocks
+}
+
+// startsBlock reports whether a line opens a new section. Match counts: its
+// directives belong to it, not to the Host block above it.
+func startsBlock(line string) bool {
+	key, _, ok := directive(line)
+	return ok && (strings.EqualFold(key, "Host") || strings.EqualFold(key, "Match"))
+}
+
+// directive parses a config line, skipping blanks and comments.
+func directive(line string) (string, string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return "", "", false
+	}
+	return splitOption(trimmed)
+}
+
+// applyHost edits an existing block in place. Only directives the editor
+// actually manages are touched; comments, indentation, ordering and repeated
+// directives (multiple IdentityFile, LocalForward, ...) are left alone.
+func applyHost(block string, host HostEntry) string {
+	label := map[string]string{"host": "Host", "hostname": "HostName", "user": "User", "port": "Port", "identityfile": "IdentityFile"}
+	want := map[string]string{
+		"host":         host.Alias,
+		"hostname":     host.HostName,
+		"user":         host.User,
+		"port":         host.Port,
+		"identityfile": host.IdentityFile,
+	}
+	extras := make([]string, 0, len(host.RawOptions))
+	for k, v := range host.RawOptions {
+		lk := strings.ToLower(k)
+		if _, known := label[lk]; known {
+			continue
+		}
+		label[lk], want[lk] = k, v
+		extras = append(extras, lk)
+	}
+	sort.Strings(extras)
+
+	// What the block says today (last value wins, matching ParseHosts and so
+	// matching what the editor showed the user).
+	have := make(map[string]string)
+	for _, line := range strings.Split(block, "\n") {
+		if key, value, ok := directive(line); ok {
+			have[strings.ToLower(key)] = value
+		}
+	}
+
+	rewritten := make(map[string]bool)
+	pad, insert, taggedLine := "  ", -1, false
+	var out []string
+	for _, line := range strings.Split(block, "\n") {
+		if _, isTags := parseTagComment(line); isTags {
+			taggedLine = true
+			if len(host.Tags) > 0 {
+				out = append(out, line[:len(line)-len(strings.TrimLeft(line, " \t"))]+formatTags(host.Tags))
+				insert = len(out)
+			}
+			continue // no tags left: drop the comment
+		}
+		key, _, ok := directive(line)
+		if !ok {
+			out = append(out, line)
+			continue
+		}
+		lk := strings.ToLower(key)
+		value, managed := want[lk]
+		value = strings.TrimSpace(value)
+		if managed && value == have[lk] {
+			out = append(out, line) // untouched: keep the user's exact line
+			insert = len(out)
+			continue
+		}
+		indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+		if lk != "host" && indent != "" {
+			pad = indent
+		}
+		// Dropped: an option the user removed, a field they cleared, or a
+		// duplicate of a directive whose single edited value now replaces it.
+		if !managed || value == "" || rewritten[lk] {
+			continue
+		}
+		rewritten[lk] = true
+		out = append(out, indent+label[lk]+" "+value)
+		insert = len(out) // new directives go after the block's last one
+	}
+
+	// Anything the block never had, in a stable order.
+	var added []string
+	if !taggedLine && len(host.Tags) > 0 {
+		added = append(added, pad+formatTags(host.Tags))
+	}
+	for _, lk := range append([]string{"hostname", "user", "port", "identityfile"}, extras...) {
+		if _, present := have[lk]; present || strings.TrimSpace(want[lk]) == "" {
+			continue
+		}
+		added = append(added, pad+label[lk]+" "+strings.TrimSpace(want[lk]))
+	}
+	if len(added) == 0 {
+		return strings.Join(out, "\n")
+	}
+	if insert < 0 {
+		insert = len(out)
+	}
+	merged := append([]string{}, out[:insert]...)
+	merged = append(merged, added...)
+	merged = append(merged, out[insert:]...)
+	return strings.Join(merged, "\n")
 }
 
 func hostHeader(block string) (string, bool) {
@@ -402,6 +578,9 @@ func validateHost(host HostEntry) error {
 func formatHost(host HostEntry) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Host %s\n", strings.TrimSpace(host.Alias))
+	if len(host.Tags) > 0 {
+		fmt.Fprintf(&b, "  %s\n", formatTags(host.Tags))
+	}
 	fmt.Fprintf(&b, "  HostName %s\n", strings.TrimSpace(host.HostName))
 	if strings.TrimSpace(host.User) != "" {
 		fmt.Fprintf(&b, "  User %s\n", strings.TrimSpace(host.User))
