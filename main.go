@@ -128,6 +128,10 @@ func main() {
 		os.Exit(1)
 	}
 	if a.connectTo != "" {
+		// Leaving the alternate screen restores whatever the shell had before
+		// TermiSSH ran, so ssh would otherwise start printing into the middle of
+		// that. Hand it a clean screen; scrollback is left alone.
+		fmt.Print("\x1b[2J\x1b[H")
 		cmd := exec.Command("ssh", a.connectTo)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
